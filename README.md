@@ -67,6 +67,26 @@ node src/mcp-server.mjs --cli list_types
 node src/mcp-server.mjs --cli invoke '{"prompt":"hello","mode":"sync"}'
 ```
 
+## 接入 Gemini Web（`gemini.google.com`）与 Gemini CLI
+- **Gemini CLI（stdio）**：在配置中添加 stdio MCP server 即可：
+  ```json
+  {
+    "mcpServers": {
+      "dsh-subagent": {
+        "command": "node",
+        "args": ["/home/lin/.gemini/config/plugins/dsh-subagent/src/mcp-server.mjs"]
+      }
+    }
+  }
+  ```
+- **Gemini Web（Streamable HTTP + OAuth 2.1 + PKCE）**：内置零依赖远程服务端（`src/http-mcp-server.mjs` + `src/oauth-server.mjs`）：
+  ```bash
+  node src/remote-cli.mjs init --port 8797 --public-url https://<host>.<tailnet>.ts.net:8443
+  node src/remote-cli.mjs install-service
+  tailscale funnel --bg --https=8443 8797
+  ```
+  在 Gemini 的 **Connected Apps → Custom Apps** 中填入 `https://<host>.<tailnet>.ts.net:8443/mcp`，OAuth 授权页输入 `init` 打印的口令即可完成登录。
+
 ## 测试与 UI 构建
 ```bash
 npm run build:ui  # 重新打包 ui/models-app.html

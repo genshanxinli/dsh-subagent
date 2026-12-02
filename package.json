@@ -5,6 +5,9 @@
   "private": true,
   "scripts": {
     "build:ui": "node scripts/build-ui.mjs",
+    "remote:init": "node src/remote-cli.mjs init",
+    "remote:serve": "node src/remote-cli.mjs serve",
+    "remote:status": "node src/remote-cli.mjs status",
     "test": "node --test test/*.test.mjs"
   },
   "devDependencies": {

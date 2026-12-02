@@ -274,20 +274,27 @@ export const TOOLS = [
   },
 ];
 
-export function createDefaultManager() {
-  const home = process.env.DSH_SUBAGENT_HOME || path.join(os.homedir(), '.dsh-subagent');
+export function createDefaultManager({
+  home = process.env.DSH_SUBAGENT_HOME || path.join(os.homedir(), '.dsh-subagent'),
+} = {}) {
   return new SubagentManager({
     home,
     backends: {
-      web: new DshWebClient(),
+      web: new DshWebClient({ authFile: path.join(home, 'auth.json') }),
       headless: new DshHeadlessClient({ home }),
     },
     worktrees: new WorktreeManager(),
   });
 }
 
-export function createMcpServer({ manager = createDefaultManager(), notify } = {}) {
+export function createMcpServer({ manager = createDefaultManager(), notify, excludeTools = [] } = {}) {
+  const excluded = new Set(Array.isArray(excludeTools) ? excludeTools : [...excludeTools]);
+  const visibleTools = excluded.size > 0 ? TOOLS.filter((t) => !excluded.has(t.name)) : TOOLS;
+
   async function callTool(name, args = {}, meta = {}) {
+    if (excluded.has(name)) {
+      throw new Error(`Tool "${name}" is disabled on this endpoint`);
+    }
     const progressToken = meta?.progressToken;
     const onProgress = progressToken !== undefined && notify
       ? ({ progress, total, message }) => {
@@ -371,7 +378,7 @@ export function createMcpServer({ manager = createDefaultManager(), notify } = {
         return { jsonrpc: '2.0', id, result: {} };
       }
       if (method === 'tools/list') {
-        return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
+        return { jsonrpc: '2.0', id, result: { tools: visibleTools } };
       }
       if (method === 'resources/list') {
         return {
