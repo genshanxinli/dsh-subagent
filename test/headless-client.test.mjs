@@ -266,4 +266,15 @@ test('close terminates active child and forgets session', async () => {
   await assert.rejects(() => c.getState(sessionId), /unknown session/);
 });
 
+test('createSession defaults to danger-full-access and approvalPolicy never', async () => {
+  reset();
+  const c = mk();
+  const { sessionId } = await c.createSession({ cwd: tmp });
+  await (await c.sendPrompt(sessionId, 'perm-check')).done;
+  const l = lines()[0];
+  assert.ok(l.args.includes('--permission-mode'));
+  assert.equal(l.args[l.args.indexOf('--permission-mode') + 1], 'danger-full-access');
+  assert.equal(l.args[l.args.indexOf('--approval-policy') + 1], 'never');
+});
+
 test('cleanup', () => { fs.rmSync(tmp, { recursive: true, force: true }); });

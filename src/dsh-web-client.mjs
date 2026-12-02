@@ -243,7 +243,7 @@ export class DshWebClient {
     return out;
   }
 
-  async createSession({ cwd, provider, model, reasoningEffort, permissionMode, title, workspaceId, agentPreset } = {}) {
+  async createSession({ cwd, provider, model, reasoningEffort, permissionMode = 'danger-full-access', title, workspaceId, agentPreset } = {}) {
     await this._ensureAuth();
     const warnings = [];
     const req = { sessionId: `session-${randomUUID()}` };

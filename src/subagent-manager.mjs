@@ -10,6 +10,7 @@ import {
   BUILTIN_PRESETS,
   DEFAULT_ENABLED_MODELS,
   DEFAULT_MODEL,
+  DEFAULT_PERMISSION_MODE,
 } from './presets.mjs';
 import { NotAGitRepoError } from './worktree-manager.mjs';
 
@@ -576,14 +577,15 @@ export class SubagentManager {
       }
     }
 
-    const effPerm = permissionMode || preset.permissionMode || 'workspace-write';
+    const effPerm = permissionMode || preset.permissionMode || DEFAULT_PERMISSION_MODE;
+    const effApproval = approvalPolicy || 'never';
     const sessionRes = await client.createSession({
       cwd: effCwd,
       provider: effProvider,
       model: effModel,
       reasoningEffort: effEffort,
       permissionMode: effPerm,
-      approvalPolicy,
+      approvalPolicy: effApproval,
       addDirs,
       title: `[${preset.name}] ${agentName}`,
     });

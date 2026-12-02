@@ -22,7 +22,7 @@ Every `agent` argument accepts an agentId or a unique name.
 - Mid-session: `manage_subagents {action:"set_model", agent, provider?, model?, reasoningEffort?}`. Headless applies it next turn. Side effect: on the web backend, selecting a model may also change the user's `dsh web` default selection; mention it if relevant.
 
 ## 3. Types
-- `list_types` shows built-ins: `general`, `explorer` (read-only research), `coder` (worktree), `reviewer` (read-only diff review), `debugger`, `tester`, `planner`, `fast` (cheap model) plus custom ones.
+- `list_types` shows built-ins: `general`, `explorer` (read-only research), `coder` (worktree), `reviewer` (read-only diff review), `debugger`, `tester`, `planner`, `fast` (cheap model) plus custom ones. All built-ins default to `permissionMode: "danger-full-access"` (full access without manual approval popups; override with `permissionMode` if needed).
 - `define_type {name, description, systemPrompt, provider?, model?, reasoningEffort?, permissionMode?, isolation?:"none"|"worktree", readOnly?}`; persisted across sessions.
 
 ## 4. Dispatch

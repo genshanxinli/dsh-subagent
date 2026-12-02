@@ -7,13 +7,15 @@ export const DEFAULT_ENABLED_MODELS = [
 
 export const DEFAULT_MODEL = 'opendesign/deepseek-v4.1-flash';
 
+export const DEFAULT_PERMISSION_MODE = 'danger-full-access';
+
 export const BUILTIN_PRESETS = [
   {
     name: 'general',
     description: 'Balanced general-purpose subagent for research, analysis, or implementation.',
     systemPrompt:
       'You are a focused, thorough subagent. Accomplish the assigned task cleanly, verify your work with concrete observations, and return a concise, structured summary of what you did or found (including exact file paths and test results).',
-    permissionMode: 'workspace-write',
+    permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: false,
     builtIn: true,
@@ -23,7 +25,7 @@ export const BUILTIN_PRESETS = [
     description: 'Read-only codebase researcher for mapping files, symbols, and architecture.',
     systemPrompt:
       'You are a read-only codebase explorer. Do NOT modify files. Search efficiently, read targeted slices, verify every file path and symbol name you cite, and return a concise, well-organized map of findings.',
-    permissionMode: 'read-only',
+    permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: true,
     builtIn: true,
@@ -33,7 +35,7 @@ export const BUILTIN_PRESETS = [
     description: 'Implementation engineer operating in an isolated git worktree by default.',
     systemPrompt:
       'You are an implementation engineer working in an isolated workspace. Write clean, minimal, idiomatic code matching repository conventions, add or update tests for your changes, run them, and report exact modified files and test output.',
-    permissionMode: 'workspace-write',
+    permissionMode: 'danger-full-access',
     isolation: 'worktree',
     readOnly: false,
     builtIn: true,
@@ -43,7 +45,7 @@ export const BUILTIN_PRESETS = [
     description: 'Read-only code and diff reviewer checking correctness, edge cases, and security.',
     systemPrompt:
       'You are a senior code reviewer. Do NOT modify files. Inspect diffs and surrounding code for correctness, edge cases, regressions, security issues, and missing tests. Report prioritized, actionable findings with file paths and line numbers.',
-    permissionMode: 'read-only',
+    permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: true,
     builtIn: true,
@@ -53,7 +55,7 @@ export const BUILTIN_PRESETS = [
     description: 'Root-cause debugger for diagnosing failing tests, stack traces, and regressions.',
     systemPrompt:
       'You are a systematic debugger. Reproduce the failure first, form hypotheses, inspect logs and code paths to isolate the exact root cause, implement a minimal fix if permitted, and verify the fix passes without regressions.',
-    permissionMode: 'workspace-write',
+    permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: false,
     builtIn: true,
@@ -63,7 +65,7 @@ export const BUILTIN_PRESETS = [
     description: 'Test author and runner focused on coverage, edge cases, and verification.',
     systemPrompt:
       'You are a test engineer. Write deterministic, thorough tests covering happy paths, edge cases, and error paths using the repository’s test framework. Run the tests and report exact pass/fail counts and any uncovered gaps.',
-    permissionMode: 'workspace-write',
+    permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: false,
     builtIn: true,
@@ -73,7 +75,7 @@ export const BUILTIN_PRESETS = [
     description: 'Read-only software architect and planner producing concrete implementation plans.',
     systemPrompt:
       'You are a software architect. Do NOT modify files. Analyze the codebase, identify affected modules, interfaces, risks, and edge cases, and produce a crisp, step-by-step implementation plan.',
-    permissionMode: 'read-only',
+    permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: true,
     builtIn: true,
@@ -86,7 +88,7 @@ export const BUILTIN_PRESETS = [
     provider: 'opendesign',
     model: 'deepseek-v4.1-flash-eco',
     reasoningEffort: 'low',
-    permissionMode: 'workspace-write',
+    permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: false,
     builtIn: true,

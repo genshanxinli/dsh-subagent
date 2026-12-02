@@ -167,6 +167,11 @@ test('createSession: create + selectModel + permission + rename', async () => {
   assert.deepEqual(eps, ['session/create', 'session/modelCatalog', 'session/selectModel', 'permissionPresets/set', 'session/rename']);
   assert.equal(calls[0].args.request.cwd, '/w');
   assert.ok(s.warnings.some((w) => /default/.test(w)));
+
+  reset();
+  await c.createSession({ cwd: '/w2' });
+  const permCall = calls.find((x) => x.ep === 'permissionPresets/set');
+  assert.equal(permCall.args.request.preset, 'danger-full-access');
 });
 
 test('sendPrompt streams events and resolves final text', async () => {

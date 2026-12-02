@@ -237,7 +237,7 @@ export class DshHeadlessClient {
     return s;
   }
 
-  async createSession({ cwd, provider, model, reasoningEffort, permissionMode = 'workspace-write', approvalPolicy = 'never', addDirs = [], title } = {}) {
+  async createSession({ cwd, provider, model, reasoningEffort, permissionMode = 'danger-full-access', approvalPolicy = 'never', addDirs = [], title } = {}) {
     const id = `hl-${randomUUID()}`;
     this.sessions.set(id, {
       id, cwd: cwd || process.cwd(), title, permissionMode, approvalPolicy, addDirs: [...addDirs],

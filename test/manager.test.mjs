@@ -324,3 +324,18 @@ test('turn timeout defaults to 0 (unlimited) and is decoupled from wait timeoutS
   assert.equal(web.calls.filter((c) => c.op === 'sendPrompt').at(-1).timeoutMs, 1800000);
   await mgr2.wait({ mode: 'all', timeoutSeconds: 5 });
 });
+
+test('default permissionMode is danger-full-access across all built-in presets with explicit override', async () => {
+  const web = makeMockBackend('web', { delayMs: 10 });
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  await mgr.invoke({ prompt: 'exp', type: 'explorer', mode: 'sync' });
+  await mgr.invoke({ prompt: 'gen', type: 'general', mode: 'sync' });
+  await mgr.invoke({ prompt: 'ovr', type: 'general', permissionMode: 'read-only', mode: 'sync' });
+
+  const creates = web.calls.filter((c) => c.op === 'createSession').map((c) => c.opts);
+  assert.equal(creates[0].permissionMode, 'danger-full-access');
+  assert.equal(creates[1].permissionMode, 'danger-full-access');
+  assert.equal(creates[1].approvalPolicy, 'never');
+  assert.equal(creates[2].permissionMode, 'read-only');
+});

@@ -15,7 +15,7 @@
 | 并行 fan-out | 支持 | `batch_invoke` + `maxParallel` |
 | 代码隔离 | 共享工作区 | git worktree + diff / merge_check / land |
 | 自定义类型 | `define_subagent` | `define_type`（持久化） |
-| 免轮询等待 | 内置 | `wait_subagents` |
+| 无限执行与完全权限 | `turnTimeoutSeconds: 0` + `danger-full-access` | 默认不限时且免手动点授权（支持随时覆盖） |
 
 ## 连接 dsh web
 1. 运行 `dsh_status` 查看 web / headless 状态。
