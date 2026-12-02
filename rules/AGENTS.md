@@ -23,7 +23,7 @@ Otherwise use Antigravity's native subagents.
 
 ## Hygiene (critical)
 - **Never poll `inspect_subagent` in a loop**; use `wait_subagents`. `wait_subagents(timeoutSeconds)` only caps one wait call (never aborts the agent); per-turn execution is unlimited by default (`turnTimeoutSeconds: 0`), and default `permissionMode` is `danger-full-access` (full permissions, no manual approval prompts). Inspect only for a one-off peek or debugging.
-- Parallel agents that write files: `workspace:"worktree"`/`isolation:"worktree"` (default for `coder`). Never let two agents edit the same checkout.
+- Parallel agents that write files: `workspace:"worktree"`/`isolation:"worktree"` (default for `coder`). Never let two agents edit the same checkout. On `dsh web`, `worktreeProvider:"auto"` (default) uses `dsh`'s native `forgePanel/requestWorktree` (`<repo>/.agents/worktrees/`) and falls back to local git worktree if unavailable.
 - Review before merging: `worktree(action:"diff")` → `merge_check` → `land` (`strategy`: `merge|squash|cherry-pick|patch`) → `cleanup`. Show the diff summary to the user; do not land unreviewed work.
 - `dsh web` running but unauthenticated: ask the user for their `dsh web` launch URL, then `dsh_connect`. Never bypass, guess, or scrape credentials/tokens.
 - State `input-required`/approval wait: tell the user to approve in the Web UI, or `send_message`; don't spin.

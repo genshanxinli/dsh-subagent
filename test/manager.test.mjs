@@ -339,3 +339,73 @@ test('default permissionMode is danger-full-access across all built-in presets w
   assert.equal(creates[1].approvalPolicy, 'never');
   assert.equal(creates[2].permissionMode, 'read-only');
 });
+
+test('native dsh web worktree: uses forgePanel/requestWorktree, captures created path, supports bases/diff/land & fallback', async () => {
+  const repo = path.join(tmp, 'native-repo');
+  await fs.mkdir(repo);
+  await git(['init', '-q', '-b', 'main'], { cwd: repo });
+  await git(['config', 'user.name', 't'], { cwd: repo });
+  await git(['config', 'user.email', 't@t'], { cwd: repo });
+  await fs.writeFile(path.join(repo, 'base.txt'), 'v1\n');
+  await git(['add', '-A'], { cwd: repo });
+  await git(['commit', '-qm', 'init'], { cwd: repo });
+  const baseSha = (await git(['rev-parse', 'HEAD'], { cwd: repo })).stdout.trim();
+
+  const nativeWtDir = path.join(repo, '.agents', 'worktrees', 'dsh-wt1');
+  let simulateUnavailable = false;
+  const baseWeb = makeMockBackend('web', { delayMs: 10 });
+  const web = {
+    ...baseWeb,
+    async requestWorktree() { return { ok: true }; },
+    async worktreeBases(_sid, query) { return { local: ['refs/heads/main'], query }; },
+    async restoreWorktree() { return { ok: true }; },
+    async cancelWorktree() { return { ok: true }; },
+    async createSession(opts) {
+      const res = await baseWeb.createSession(opts);
+      if (opts.worktree) {
+        if (simulateUnavailable) {
+          return { ...res, worktreeFallbackReason: 'worktrees disabled' };
+        }
+        return { ...res, worktree: { native: true, pending: true, from: opts.worktreeFrom, requestedName: opts.worktreeName, repoRoot: repo } };
+      }
+      return res;
+    },
+    sendPrompt(sessionId, text, { onEvent, timeoutMs }) {
+      baseWeb.calls.push({ op: 'sendPrompt', sessionId, text, timeoutMs });
+      const done = (async () => {
+        await fs.mkdir(path.dirname(nativeWtDir), { recursive: true });
+        await git(['worktree', 'add', '-b', 'dsh-wt1', nativeWtDir, baseSha], { cwd: repo });
+        await fs.writeFile(path.join(nativeWtDir, 'native.txt'), 'from-dsh\n');
+        onEvent?.({
+          type: 'worktree_created',
+          worktree: { path: await fs.realpath(nativeWtDir), branch: 'dsh-wt1', base: baseSha, repoRoot: await fs.realpath(repo), native: true },
+        });
+        onEvent?.({ type: 'text', delta: 'done-native' });
+        return { finalText: 'done-native', reason: 'completed' };
+      })();
+      return Promise.resolve({ turnId: 't-native', done });
+    },
+  };
+
+  const wm = new WorktreeManager({ root: path.join(tmp, 'wts') });
+  const mgr = new SubagentManager({ home: tmp, backends: { web }, worktrees: wm });
+
+  const a = await mgr.invoke({ prompt: 'work in native wt', type: 'coder', cwd: repo, mode: 'sync', worktreeFrom: 'refs/heads/main' });
+  assert.equal(a.worktree.native, true);
+  assert.equal(a.worktree.branch, 'dsh-wt1');
+  assert.equal(await mgr.worktree({ action: 'bases', agent: a.agentId, query: 'main' }).then((r) => r.query), 'main');
+  const diff = await mgr.worktree({ action: 'diff', agent: a.agentId });
+  assert.match(diff.patch, /\+from-dsh/);
+  const landed = await mgr.worktree({ action: 'land', agent: a.agentId, strategy: 'merge', message: 'land native' });
+  assert.equal(landed.ok, true);
+  assert.equal(await fs.readFile(path.join(repo, 'native.txt'), 'utf8'), 'from-dsh\n');
+  await mgr.worktree({ action: 'cleanup', agent: a.agentId });
+
+  // Fallback to local WorktreeManager when forgePanel reports unavailable
+  simulateUnavailable = true;
+  const b = await mgr.invoke({ prompt: 'fallback wt', type: 'coder', cwd: repo, mode: 'async' });
+  assert.equal(Boolean(b.worktree.native), false);
+  assert.ok(b.worktree.path.startsWith(await fs.realpath(path.join(tmp, 'wts'))));
+  assert.ok(b.warnings.some((w) => w.includes('fell back to local git worktree')));
+  await mgr.manage({ action: 'kill', agent: b.agentId, cleanup: true });
+});

@@ -43,9 +43,9 @@ Every `agent` argument accepts an agentId or a unique name.
 - `manage_subagents` actions: `list`, `status`, `inspect`, `cancel`, `kill`, `kill_all`, `set_model`, `archive`, `cleanup`.
 
 ## 7. Safe parallel coding (git worktrees)
-1. `invoke`/`batch_invoke` with `workspace:"worktree"` per task (or type `coder`); each agent gets branch `dsh/<id>` in its own worktree.
-2. `wait_subagents`.
-3. `worktree {action:"status", agent}` then `{action:"diff", agent}`; review (optionally via a `reviewer` agent) and summarize for the user.
+1. `invoke`/`batch_invoke` with `workspace:"worktree"` per task (or type `coder`), optionally passing `worktreeProvider` (`"auto"` default | `"dsh"` | `"local"`), `worktreeFrom`, `worktreeName`. On `dsh web` with `forge-bundle`, `"auto"` uses `dsh`'s native `forgePanel/requestWorktree` (`<repo>/.agents/worktrees/<name>`, visible in `dsh web`'s Change requests & worktrees panel), falling back to `~/.dsh-subagent/worktrees/` if unavailable or on `headless`.
+2. `wait_subagents` (resolves native worktree path automatically on turn completion).
+3. `worktree {action:"status", agent}` then `{action:"diff", agent}`; review (optionally via a `reviewer` agent) and summarize for the user. Also supports `{action:"bases", agent, query?}` and `{action:"restore", agent}` on `dsh web`.
 4. `{action:"merge_check", agent}` → `{clean, conflicts}`. If conflicts, `send_message` the agent to rebase/resolve.
 5. After user-appropriate approval: `{action:"land", agent, strategy:"merge"|"squash"|"cherry-pick"|"patch", message?}` (dirty changes auto-committed first).
 6. `{action:"cleanup", agent}` removes worktree and branch.

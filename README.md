@@ -13,7 +13,7 @@
 | 模型 | Antigravity 模型 | 任意 dsh provider/model/`reasoningEffort` |
 | 实时可视化 | 对话内 | `dsh web` Web UI (`webUrl`) |
 | 并行 fan-out | 支持 | `batch_invoke` + `maxParallel` |
-| 代码隔离 | 共享工作区 | git worktree + diff / merge_check / land |
+| 代码隔离 | 共享工作区 | `dsh` 原生 worktree（`forgePanel/requestWorktree`）+ 本地回退 + diff / merge_check / land |
 | 自定义类型 | `define_subagent` | `define_type`（持久化） |
 | 无限执行与完全权限 | `turnTimeoutSeconds: 0` + `danger-full-access` | 默认不限时且免手动点授权（支持随时覆盖） |
 
@@ -43,7 +43,7 @@
 | `wait_subagents` | 事件驱动等待（`any` / `all`） |
 | `inspect_subagent` | 一次性查看进度、工具调用、token |
 | `manage_subagents` | `list` `status` `inspect` `cancel` `kill` `kill_all` `set_model` `archive` `cleanup` |
-| `worktree` | `diff` `status` `merge_check` `land` `cleanup` |
+| `worktree` | `diff` `status` `merge_check` `land` `cleanup` `bases` `restore` |
 
 典型流程：`dsh_status` → `invoke`/`batch_invoke(tasks[].workspace: "worktree")` → 把 `webUrl` 发给用户 → `wait_subagents` → `worktree diff` → `merge_check` → `land` → `cleanup`。详见 [SKILL.md](skills/dsh-subagent/SKILL.md)。
 

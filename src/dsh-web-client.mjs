@@ -78,6 +78,34 @@ export function normalizeWireEvent(ev) {
       const isErr = m.isError === true || d.error !== undefined;
       return [{ type: 'tool_call', id: m.toolCallId, status: isErr ? 'error' : 'done', output: textOfContent(m.content) || d.error, seq: ev.seq }];
     }
+    case 'plugin:worktree/created':
+      if (!d.path) return [];
+      return [{
+        type: 'worktree_created',
+        seq: ev.seq,
+        worktree: {
+          path: d.path,
+          branch: d.branch,
+          base: d.baseCommit,
+          repoRoot: d.repositoryRoot,
+          native: true,
+        },
+      }];
+    case 'plugin:client-ui-forge/worktree':
+      if (d.kind === 'created' && d.path) {
+        return [{
+          type: 'worktree_created',
+          seq: ev.seq,
+          worktree: {
+            path: d.path,
+            branch: d.branch,
+            base: d.baseCommit,
+            repoRoot: d.repositoryRoot,
+            native: true,
+          },
+        }];
+      }
+      return [];
     default: return [];
   }
 }
@@ -243,7 +271,19 @@ export class DshWebClient {
     return out;
   }
 
-  async createSession({ cwd, provider, model, reasoningEffort, permissionMode = 'danger-full-access', title, workspaceId, agentPreset } = {}) {
+  async createSession({
+    cwd,
+    provider,
+    model,
+    reasoningEffort,
+    permissionMode = 'danger-full-access',
+    title,
+    workspaceId,
+    agentPreset,
+    worktree = false,
+    worktreeFrom = null,
+    worktreeName = null,
+  } = {}) {
     await this._ensureAuth();
     const warnings = [];
     const req = { sessionId: `session-${randomUUID()}` };
@@ -272,8 +312,100 @@ export class DshWebClient {
       try { await this.rpc('session', 'rename', { request: { sessionId, title } }); }
       catch (e) { warnings.push(`rename failed: ${e.message}`); }
     }
+    let worktreeRes;
+    let worktreeFallbackReason;
+    if (worktree) {
+      try {
+        const wt = await this.requestWorktree(sessionId, { from: worktreeFrom ?? null, name: worktreeName ?? null });
+        worktreeRes = {
+          native: true,
+          pending: true,
+          from: worktreeFrom ?? null,
+          requestedName: 'requestedName' in wt ? wt.requestedName : (worktreeName ?? null),
+          repoRoot: cwd || null,
+        };
+        if (wt.warning) warnings.push(wt.warning);
+      } catch (e) {
+        const code = e?.code || '';
+        const isUnavailable = code === 'forgePanel/worktrees-unavailable'
+          || code === 'gateway/not-found'
+          || code === 'gateway/method-not-found'
+          || e?.status === 404;
+        if (isUnavailable) {
+          worktreeFallbackReason = e.message || 'native dsh worktree unavailable';
+        } else {
+          throw e;
+        }
+      }
+    }
     this._cache.set(sessionId, { lastSeq: -1 });
-    return { sessionId, webUrl: `${this.baseUrl}/?session=${encodeURIComponent(sessionId)}`, model: selected, ...(warnings.length ? { warnings } : {}) };
+    return {
+      sessionId,
+      webUrl: `${this.baseUrl}/?session=${encodeURIComponent(sessionId)}`,
+      model: selected,
+      ...(worktreeRes ? { worktree: worktreeRes } : {}),
+      ...(worktreeFallbackReason ? { worktreeFallbackReason } : {}),
+      ...(warnings.length ? { warnings } : {}),
+    };
+  }
+
+  async requestWorktree(sessionId, { from = null, name = null } = {}) {
+    await this._ensureAuth();
+    let requestedName = name ?? null;
+    let warning;
+    try {
+      await this.rpc('forgePanel', 'requestWorktree', {
+        sessionId,
+        from: from ?? null,
+        name: requestedName,
+      });
+    } catch (e) {
+      if (e?.code === 'forgePanel/branch-exists' && requestedName !== null) {
+        warning = `Worktree branch "${requestedName}" already existed; let dsh generate a unique name`;
+        requestedName = null;
+        await this.rpc('forgePanel', 'requestWorktree', {
+          sessionId,
+          from: from ?? null,
+          name: null,
+        });
+      } else {
+        throw e;
+      }
+    }
+    return { ok: true, requestedName, ...(warning ? { warning } : {}) };
+  }
+
+  async cancelWorktree(sessionId) {
+    await this._ensureAuth();
+    await this.rpc('forgePanel', 'cancelWorktree', { sessionId });
+    return { ok: true };
+  }
+
+  async restoreWorktree(sessionId) {
+    await this._ensureAuth();
+    await this.rpc('forgePanel', 'restoreWorktree', { sessionId });
+    return { ok: true };
+  }
+
+  async worktreeBases(sessionId, query = '') {
+    await this._ensureAuth();
+    return this.rpc('forgePanel', 'worktreeBases', { sessionId, query });
+  }
+
+  async worktreeCleanup(sessionId, revision = null) {
+    await this._ensureAuth();
+    return this.rpc('forgePanel', 'worktreeCleanup', { sessionId, revision });
+  }
+
+  async getWorktree(sessionId) {
+    await this._ensureAuth();
+    const events = await this._page(sessionId);
+    for (let i = events.length - 1; i >= 0; i--) {
+      const normalized = normalizeWireEvent(events[i]);
+      const found = normalized.find((n) => n.type === 'worktree_created');
+      if (found?.worktree?.path) return found.worktree;
+    }
+    return null;
   }
 
   async setModel(sessionId, { provider, model, reasoningEffort } = {}) {

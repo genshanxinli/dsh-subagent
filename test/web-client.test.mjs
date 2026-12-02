@@ -83,6 +83,18 @@ before(async () => {
         case 'session/page': return reply(res, env.rpcId, { ok: true, value: { records: [...events].reverse().map((event) => ({ type: 'event', event })), hasMore: false } });
         case 'session/list': return reply(res, env.rpcId, { ok: true, value: { items: [{ sessionId: 's1' }] } });
         case 'workspace/archiveSession': return reply(res, env.rpcId, { ok: true, value: { archived: true } });
+        case 'forgePanel/requestWorktree': {
+          if (a.name === 'taken-branch') {
+            return reply(res, env.rpcId, { ok: false, error: { code: 'forgePanel/branch-exists', message: 'branch exists' } });
+          }
+          if (a.from === 'unavailable') {
+            return reply(res, env.rpcId, { ok: false, error: { code: 'forgePanel/worktrees-unavailable', message: 'worktrees disabled' } });
+          }
+          return reply(res, env.rpcId, { ok: true, value: null });
+        }
+        case 'forgePanel/worktreeBases': return reply(res, env.rpcId, { ok: true, value: { local: ['refs/heads/main'], remotes: [] } });
+        case 'forgePanel/restoreWorktree': return reply(res, env.rpcId, { ok: true, value: null });
+        case 'forgePanel/cancelWorktree': return reply(res, env.rpcId, { ok: true, value: null });
         case 'session/boom': return reply(res, env.rpcId, { ok: false, error: { code: 'session/not-found', message: 'nope', details: {} } });
         default: res.writeHead(404); return res.end();
       }
@@ -241,4 +253,38 @@ test('sendPrompt defaults to unlimited timeoutMs=0 without aborting', async () =
   const r = await done;
   assert.equal(r.reason, 'completed');
   assert.equal(calls.some((x) => x.ep === 'session/cancel'), false);
+});
+
+test('forgePanel native worktree: requestWorktree, branch-exists retry, fallback marker, event & getWorktree', async () => {
+  reset();
+  const c = mk({ cookie: `${COOKIE}=${COOKIE_VAL}` });
+
+  const s1 = await c.createSession({ cwd: '/repo', worktree: true, worktreeFrom: 'refs/heads/main', worktreeName: 'taken-branch' });
+  assert.equal(s1.worktree.native, true);
+  assert.equal(s1.worktree.pending, true);
+  assert.equal(s1.worktree.requestedName, null);
+  assert.ok(s1.warnings.some((w) => /already existed/.test(w)));
+  const wtCalls = calls.filter((x) => x.ep === 'forgePanel/requestWorktree');
+  assert.equal(wtCalls.length, 2);
+  assert.deepEqual(wtCalls[0].args, { sessionId: s1.sessionId, from: 'refs/heads/main', name: 'taken-branch' });
+  assert.deepEqual(wtCalls[1].args, { sessionId: s1.sessionId, from: 'refs/heads/main', name: null });
+
+  reset();
+  const s2 = await c.createSession({ cwd: '/repo', worktree: true, worktreeFrom: 'unavailable' });
+  assert.match(s2.worktreeFallbackReason, /disabled/);
+  assert.equal(s2.worktree, undefined);
+
+  events.push({
+    type: 'plugin:worktree/created',
+    seq: 99,
+    time: 100,
+    data: { path: '/repo/.agents/worktrees/dsh-1234', branch: 'dsh-1234', baseCommit: 'deadbeef', repositoryRoot: '/repo' },
+  });
+  const wt = await c.getWorktree(s1.sessionId);
+  assert.deepEqual(wt, { path: '/repo/.agents/worktrees/dsh-1234', branch: 'dsh-1234', base: 'deadbeef', repoRoot: '/repo', native: true });
+
+  const bases = await c.worktreeBases(s1.sessionId, 'main');
+  assert.deepEqual(bases.local, ['refs/heads/main']);
+  await c.restoreWorktree(s1.sessionId);
+  assert.equal(calls.at(-1).ep, 'forgePanel/restoreWorktree');
 });

@@ -12,7 +12,7 @@ import {
   DEFAULT_MODEL,
   DEFAULT_PERMISSION_MODE,
 } from './presets.mjs';
-import { NotAGitRepoError } from './worktree-manager.mjs';
+import { NotAGitRepoError, git } from './worktree-manager.mjs';
 
 const TERMINAL_OR_READY = new Set(['done', 'idle', 'error', 'cancelled', 'input-required']);
 const MAX_EVENTS = 200;
@@ -481,6 +481,9 @@ export class SubagentManager {
     systemPrompt,
     timeoutSeconds = 600,
     turnTimeoutSeconds,
+    worktreeProvider = 'auto',
+    worktreeFrom,
+    worktreeName,
   } = {}) {
     await this.init();
     if (!prompt || typeof prompt !== 'string') throw new Error('prompt is required');
@@ -501,22 +504,38 @@ export class SubagentManager {
 
     // Workspace isolation
     const effIso = isolation || workspace || preset.isolation || 'none';
+    const wantsWorktree = effIso === 'worktree' || effIso === 'share' || effIso === 'branch';
     let effCwd = cwd || process.cwd();
     let worktreeInfo = null;
-    if (effIso === 'worktree' || effIso === 'share' || effIso === 'branch') {
-      if (!this.worktrees) {
+    let useNativeWorktree = false;
+
+    if (wantsWorktree) {
+      let isGitRepo = true;
+      try {
+        const probe = await git(['rev-parse', '--show-toplevel'], { cwd: effCwd });
+        if (probe.code !== 0) isGitRepo = false;
+      } catch {
+        isGitRepo = false;
+      }
+
+      if (!isGitRepo) {
+        if (worktreeProvider === 'dsh') {
+          throw new NotAGitRepoError(effCwd);
+        }
+        warnings.push(`Not a git repository (${effCwd}); falling back to shared cwd`);
+      } else if (kind === 'web' && (worktreeProvider === 'auto' || worktreeProvider === 'dsh') && typeof client.requestWorktree === 'function') {
+        useNativeWorktree = true;
+      } else if (worktreeProvider === 'dsh') {
+        throw new Error(`Native dsh worktree requires the "web" backend with forgePanel support (current backend: ${kind})`);
+      } else if (!this.worktrees) {
         warnings.push('WorktreeManager not configured; using shared cwd');
       } else {
-        try {
-          worktreeInfo = await this.worktrees.create({ repo: effCwd, id: agentName });
-          effCwd = worktreeInfo.path;
-        } catch (err) {
-          if (err instanceof NotAGitRepoError || err?.code === 'NOT_A_GIT_REPO') {
-            warnings.push(`Not a git repository (${effCwd}); falling back to shared cwd`);
-          } else {
-            throw err;
-          }
-        }
+        worktreeInfo = await this.worktrees.create({
+          repo: effCwd,
+          id: agentName,
+          ...(worktreeFrom ? { baseRef: worktreeFrom } : {}),
+        });
+        effCwd = worktreeInfo.path;
       }
     }
 
@@ -579,7 +598,7 @@ export class SubagentManager {
 
     const effPerm = permissionMode || preset.permissionMode || DEFAULT_PERMISSION_MODE;
     const effApproval = approvalPolicy || 'never';
-    const sessionRes = await client.createSession({
+    let sessionRes = await client.createSession({
       cwd: effCwd,
       provider: effProvider,
       model: effModel,
@@ -588,7 +607,37 @@ export class SubagentManager {
       approvalPolicy: effApproval,
       addDirs,
       title: `[${preset.name}] ${agentName}`,
+      ...(useNativeWorktree ? { worktree: true, worktreeFrom: worktreeFrom ?? null, worktreeName: worktreeName ?? null } : {}),
     });
+
+    if (useNativeWorktree && sessionRes.worktreeFallbackReason) {
+      await client.close(sessionRes.sessionId, { archive: true }).catch(() => {});
+      if (worktreeProvider === 'dsh') {
+        throw new Error(`Native dsh worktree unavailable: ${sessionRes.worktreeFallbackReason}`);
+      }
+      warnings.push(`Native dsh worktree unavailable (${sessionRes.worktreeFallbackReason}); fell back to local git worktree`);
+      if (this.worktrees) {
+        worktreeInfo = await this.worktrees.create({
+          repo: effCwd,
+          id: agentName,
+          ...(worktreeFrom ? { baseRef: worktreeFrom } : {}),
+        });
+        effCwd = worktreeInfo.path;
+      }
+      sessionRes = await client.createSession({
+        cwd: effCwd,
+        provider: effProvider,
+        model: effModel,
+        reasoningEffort: effEffort,
+        permissionMode: effPerm,
+        approvalPolicy: effApproval,
+        addDirs,
+        title: `[${preset.name}] ${agentName}`,
+      });
+    } else if (sessionRes.worktree) {
+      worktreeInfo = sessionRes.worktree;
+    }
+
     if (sessionRes.warnings?.length) warnings.push(...sessionRes.warnings);
 
     const effSys = systemPrompt || preset.systemPrompt;
@@ -689,6 +738,10 @@ export class SubagentManager {
       } else if (ev.type === 'usage' && ev.usage) {
         rec.usage = ev.usage;
         turnRecord.usage = ev.usage;
+      } else if (ev.type === 'worktree_created' && ev.worktree?.path) {
+        rec.worktree = { ...(rec.worktree || {}), ...ev.worktree, pending: false, native: true };
+        rec.cwd = ev.worktree.path;
+        this._saveAgent(rec).catch(() => {});
       } else if (ev.type === 'turn_end' && ev.finalText) {
         rec.lastText = ev.finalText;
       }
@@ -715,6 +768,7 @@ export class SubagentManager {
           rec.usage = res.usage;
           turnRecord.usage = res.usage;
         }
+        await this._syncNativeWorktree(rec);
         rec.updatedAt = this.now();
 
         if (activeFlag.cancelRequested || res?.reason === 'aborted') {
@@ -905,9 +959,26 @@ export class SubagentManager {
     });
   }
 
+  async _syncNativeWorktree(rec) {
+    if (!rec?.worktree?.native || rec.worktree.path) return rec.worktree;
+    const client = this.backends[rec.backend];
+    if (!client?.getWorktree) return rec.worktree;
+    try {
+      const wt = await client.getWorktree(rec.sessionId);
+      if (wt?.path) {
+        rec.worktree = { ...rec.worktree, ...wt, pending: false, native: true };
+        rec.cwd = wt.path;
+        rec.updatedAt = this.now();
+        await this._saveAgent(rec);
+      }
+    } catch { /* ignore sync failures */ }
+    return rec.worktree;
+  }
+
   async inspect(agent, { events = 30, messages = false } = {}) {
     await this.init();
     const rec = this._resolveAgent(agent);
+    await this._syncNativeWorktree(rec);
     let backendState = null;
     let backendMessages = null;
     const client = this.backends[rec.backend];
@@ -1004,7 +1075,11 @@ export class SubagentManager {
           try { await client.close(rec.sessionId, { archive }); } catch { /* ignore */ }
         }
         if (cleanup && rec.worktree && this.worktrees) {
-          await this.worktrees.cleanup(rec.worktree.path, { force: true });
+          if (rec.worktree.path) {
+            await this.worktrees.cleanup(rec.worktree.path, { force: true });
+          } else if (rec.worktree.native && client?.cancelWorktree) {
+            try { await client.cancelWorktree(rec.sessionId); } catch { /* ignore */ }
+          }
           delete rec.worktree;
         }
         rec.state = 'cancelled';
@@ -1035,8 +1110,13 @@ export class SubagentManager {
       }
       case 'cleanup': {
         const rec = this._resolveAgent(agent);
+        await this._syncNativeWorktree(rec);
         if (rec.worktree && this.worktrees) {
-          await this.worktrees.cleanup(rec.worktree.path, { force: true });
+          if (rec.worktree.path) {
+            await this.worktrees.cleanup(rec.worktree.path, { force: true });
+          } else if (rec.worktree.native && this.backends[rec.backend]?.cancelWorktree) {
+            try { await this.backends[rec.backend].cancelWorktree(rec.sessionId); } catch { /* ignore */ }
+          }
           delete rec.worktree;
           rec.updatedAt = this.now();
           await this._saveAgent(rec);
@@ -1048,15 +1128,37 @@ export class SubagentManager {
     }
   }
 
-  async worktree({ action, agent, strategy, into, message, force = false, stat = false, maxBytes = 200000 } = {}) {
+  async worktree({ action, agent, strategy, into, message, force = false, stat = false, maxBytes = 200000, query = '' } = {}) {
     await this.init();
-    if (!this.worktrees) throw new Error('WorktreeManager is not configured');
     const rec = this._resolveAgent(agent);
-    if (!rec.worktree?.path) throw new Error(`Subagent "${rec.name}" (${rec.agentId}) does not have an isolated git worktree`);
+    const client = this.backends[rec.backend];
+
+    if (action === 'bases') {
+      if (!client?.worktreeBases) throw new Error(`worktree "bases" requires the web backend (current: ${rec.backend})`);
+      return client.worktreeBases(rec.sessionId, query || '');
+    }
+    if (action === 'restore') {
+      if (!client?.restoreWorktree) throw new Error(`worktree "restore" requires the web backend (current: ${rec.backend})`);
+      return client.restoreWorktree(rec.sessionId);
+    }
+
+    if (!this.worktrees) throw new Error('WorktreeManager is not configured');
+    if (!rec.worktree) throw new Error(`Subagent "${rec.name}" (${rec.agentId}) does not have an isolated git worktree`);
+    await this._syncNativeWorktree(rec);
+    if (!rec.worktree.path) {
+      if (action === 'cleanup' && rec.worktree.native && client?.cancelWorktree) {
+        await client.cancelWorktree(rec.sessionId);
+        delete rec.worktree;
+        rec.updatedAt = this.now();
+        await this._saveAgent(rec);
+        return { ok: true, cancelledPendingNativeWorktree: true };
+      }
+      throw new Error(`Native dsh worktree for "${rec.name}" (${rec.agentId}) is pending first turn creation`);
+    }
     const wtPath = rec.worktree.path;
     switch (action) {
       case 'status': return this.worktrees.status(wtPath);
-      case 'diff': return this.worktrees.diff(wtPath, { stat, maxBytes });
+      case 'diff': return this.worktrees.diff(wtPath, { ...(rec.worktree.base ? { base: rec.worktree.base } : {}), stat, maxBytes });
       case 'merge_check': return this.worktrees.mergeCheck(wtPath, { into });
       case 'land': return this.worktrees.land(wtPath, { strategy, into, message });
       case 'cleanup': {
