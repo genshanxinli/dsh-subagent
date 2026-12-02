@@ -228,3 +228,12 @@ test('timeout aborts the turn', async () => {
   const r = await done;
   assert.ok(['timeout', 'completed'].includes(r.reason));
 });
+
+test('sendPrompt defaults to unlimited timeoutMs=0 without aborting', async () => {
+  reset();
+  const c = mk({ cookie: `${COOKIE}=${COOKIE_VAL}` });
+  const { done } = await c.sendPrompt('sX', 'unlimited');
+  const r = await done;
+  assert.equal(r.reason, 'completed');
+  assert.equal(calls.some((x) => x.ep === 'session/cancel'), false);
+});

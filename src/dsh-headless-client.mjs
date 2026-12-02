@@ -259,7 +259,7 @@ export class DshHeadlessClient {
     return file;
   }
 
-  async sendPrompt(handleId, text, { onEvent, timeoutMs = 600000 } = {}) {
+  async sendPrompt(handleId, text, { onEvent, timeoutMs = 0 } = {}) {
     const s = this._get(handleId);
     if (s.child) throw new Error('turn already running; use steer() or abort() first');
     const av = await this.available();

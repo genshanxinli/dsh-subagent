@@ -239,6 +239,37 @@ code {
   cursor: not-allowed;
 }
 .btn-xs { padding: 3px 8px; font-size: 11px; }
+.timeout-bar {
+  padding: 9px 12px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+.timeout-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  font-size: 12px;
+}
+.timeout-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.num-input {
+  width: 78px;
+  padding: 3px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--color-border-primary, #d0d7de);
+  background: var(--color-background-primary, #ffffff);
+  color: var(--color-text-primary, #1f2328);
+  font: inherit;
+  font-size: 12px;
+}
 .btn-active {
   background: var(--color-background-info, rgba(9, 105, 218, 0.12));
   color: var(--color-text-info, #0969da);

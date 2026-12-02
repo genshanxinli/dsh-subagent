@@ -41,8 +41,8 @@ function makeMockBackend(kind, { ok = true, reachable = false, authenticated = f
         model: opts.model ? { provider: opts.provider || 'opendesign', model: opts.model, reasoningEffort: opts.reasoningEffort } : null,
       };
     },
-    sendPrompt(sessionId, text, { onEvent }) {
-      this.calls.push({ op: 'sendPrompt', sessionId, text });
+    sendPrompt(sessionId, text, { onEvent, timeoutMs }) {
+      this.calls.push({ op: 'sendPrompt', sessionId, text, timeoutMs });
       const s = sessions.get(sessionId);
       s.aborted = false;
       const turnId = `turn-${s.turns.length + 1}`;
@@ -140,8 +140,6 @@ test('invoke prepends subagent_instructions and supports batch_invoke + wait any
     mode: 'async',
   });
   assert.equal(batch.agents.length, 2);
-  const firstCall = web.calls.find((c) => c.op === 'sendPrompt');
-  assert.match(firstCall.text, /<subagent_instructions role="explorer">/);
 
   const anyRes = await mgr.wait({ agents: ['t1', 't2'], mode: 'any' });
   assert.ok(anyRes.done.length >= 1);
@@ -149,6 +147,8 @@ test('invoke prepends subagent_instructions and supports batch_invoke + wait any
   const allRes = await mgr.wait({ agents: ['t1', 't2'], mode: 'all' });
   assert.equal(allRes.done.length, 2);
   assert.equal(allRes.timedOut, false);
+  assert.ok(web.calls.some((c) => c.op === 'sendPrompt' && /<subagent_instructions role="explorer">/.test(c.text)));
+  assert.ok(web.calls.some((c) => c.op === 'sendPrompt' && /<subagent_instructions role="fast">/.test(c.text)));
 });
 
 test('send_message: idle continuation, queued while running, steer with interrupt', async () => {
@@ -287,4 +287,40 @@ test('model allowlist: defaults to flash + flash-eco, enforces on invoke/set_mod
   const resetRes = await mgr2.setModelConfig({ reset: true });
   assert.deepEqual(resetRes.config.enabledModels, ['opendesign/deepseek-v4.1-flash', 'opendesign/deepseek-v4.1-flash-eco']);
   assert.equal(resetRes.config.defaultModel, 'opendesign/deepseek-v4.1-flash');
+  assert.equal(resetRes.config.defaultTurnTimeoutSeconds, 0);
+});
+
+test('turn timeout defaults to 0 (unlimited) and is decoupled from wait timeoutSeconds', async () => {
+  const web = makeMockBackend('web', { delayMs: 250 });
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  // invoke defaults to turnTimeoutSeconds=0 even if sync/wait timeoutSeconds is short
+  const asyncAgent = await mgr.invoke({ prompt: 'long work', name: 'long1', mode: 'async', timeoutSeconds: 1 });
+  await new Promise((r) => setTimeout(r, 20));
+  const firstPrompt = web.calls.find((c) => c.op === 'sendPrompt');
+  assert.equal(firstPrompt.timeoutMs, 0);
+
+  // wait timing out does NOT abort or cancel the running subagent
+  const timedOutWait = await mgr.wait({ agents: [asyncAgent.agentId], mode: 'all', timeoutSeconds: 0.05 });
+  assert.equal(timedOutWait.timedOut, true);
+  assert.deepEqual(timedOutWait.pending, [asyncAgent.agentId]);
+  assert.equal(web.calls.some((c) => c.op === 'abort'), false);
+
+  // Second wait finishes cleanly
+  const doneWait = await mgr.wait({ agents: [asyncAgent.agentId], mode: 'all', timeoutSeconds: 5 });
+  assert.equal(doneWait.timedOut, false);
+  assert.equal(doneWait.done[0].state, 'done');
+
+  // Explicit turnTimeoutSeconds & persisted defaultTurnTimeoutSeconds
+  await mgr.invoke({ prompt: 'capped', name: 'capped1', turnTimeoutSeconds: 45 });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(web.calls.filter((c) => c.op === 'sendPrompt').at(-1).timeoutMs, 45000);
+
+  await mgr.setModelConfig({ defaultTurnTimeoutSeconds: 1800 });
+  const mgr2 = new SubagentManager({ home: tmp, backends: { web } });
+  assert.equal((await mgr2.getModelConfig()).defaultTurnTimeoutSeconds, 1800);
+  await mgr2.invoke({ prompt: 'uses cfg', name: 'cfg1' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(web.calls.filter((c) => c.op === 'sendPrompt').at(-1).timeoutMs, 1800000);
+  await mgr2.wait({ mode: 'all', timeoutSeconds: 5 });
 });

@@ -22,7 +22,7 @@ Otherwise use Antigravity's native subagents.
 7. Steer with `send_message` (`interrupt:true` redirects a running agent; `false` queues; idle agent starts a new turn).
 
 ## Hygiene (critical)
-- **Never poll `inspect_subagent` in a loop**; use `wait_subagents`. Inspect only for a one-off peek or debugging.
+- **Never poll `inspect_subagent` in a loop**; use `wait_subagents`. `wait_subagents(timeoutSeconds)` only caps one wait call (never aborts the agent); per-turn execution is unlimited by default (`turnTimeoutSeconds: 0`). Inspect only for a one-off peek or debugging.
 - Parallel agents that write files: `workspace:"worktree"`/`isolation:"worktree"` (default for `coder`). Never let two agents edit the same checkout.
 - Review before merging: `worktree(action:"diff")` → `merge_check` → `land` (`strategy`: `merge|squash|cherry-pick|patch`) → `cleanup`. Show the diff summary to the user; do not land unreviewed work.
 - `dsh web` running but unauthenticated: ask the user for their `dsh web` launch URL, then `dsh_connect`. Never bypass, guess, or scrape credentials/tokens.

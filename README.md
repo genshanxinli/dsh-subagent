@@ -57,6 +57,7 @@
 | `DSH_BIN` | `dsh` | dsh 可执行文件 |
 | `DSH_SUBAGENT_HOME` | `~/.dsh-subagent` | 状态、类型、`config.json`、worktree 目录 |
 | `DSH_ENABLED_MODELS` | `opendesign/deepseek-v4.1-flash,opendesign/deepseek-v4.1-flash-eco` | 无 `config.json` 时的初始启用模型（`*` 表示全部） |
+| `DSH_TURN_TIMEOUT_SECONDS` | `0` | 无 `config.json` 时的默认单轮执行超时秒数（`0` = 不限时；`wait_subagents` 的 `timeoutSeconds` 仅限制单次等待，不中止任务） |
 | `DSH_BACKEND` | `auto` | `auto` / `web` / `headless` |
 
 ## CLI 调试模式

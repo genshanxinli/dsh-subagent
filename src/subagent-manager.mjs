@@ -30,19 +30,31 @@ export function parseModelKey(key) {
   return { provider: provider || undefined, model: model || undefined };
 }
 
+function parseNonNegativeSeconds(val, fallback = 0) {
+  if (val === undefined || val === null || val === '') return fallback;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new Error('defaultTurnTimeoutSeconds must be a non-negative number (0 = unlimited)');
+  }
+  return num;
+}
+
 function defaultModelConfigFromEnv() {
+  const defaultTurnTimeoutSeconds = (() => {
+    try { return parseNonNegativeSeconds(process.env.DSH_TURN_TIMEOUT_SECONDS, 0); } catch { return 0; }
+  })();
   const raw = process.env.DSH_ENABLED_MODELS;
   if (raw !== undefined) {
     const trimmed = raw.trim();
     if (trimmed === '*') {
-      return { enabledModels: [...DEFAULT_ENABLED_MODELS], defaultModel: DEFAULT_MODEL, allowAllModels: true };
+      return { enabledModels: [...DEFAULT_ENABLED_MODELS], defaultModel: DEFAULT_MODEL, allowAllModels: true, defaultTurnTimeoutSeconds };
     }
     const list = [...new Set(trimmed.split(',').map((s) => s.trim()).filter(Boolean))];
     if (list.length > 0) {
-      return { enabledModels: list, defaultModel: list[0], allowAllModels: false };
+      return { enabledModels: list, defaultModel: list[0], allowAllModels: false, defaultTurnTimeoutSeconds };
     }
   }
-  return { enabledModels: [...DEFAULT_ENABLED_MODELS], defaultModel: DEFAULT_MODEL, allowAllModels: false };
+  return { enabledModels: [...DEFAULT_ENABLED_MODELS], defaultModel: DEFAULT_MODEL, allowAllModels: false, defaultTurnTimeoutSeconds };
 }
 
 function normalizeModelConfig(raw = {}) {
@@ -60,10 +72,12 @@ function normalizeModelConfig(raw = {}) {
   } else if (!defaultModel) {
     defaultModel = enabledModels[0] || DEFAULT_MODEL;
   }
+  const defaultTurnTimeoutSeconds = parseNonNegativeSeconds(raw.defaultTurnTimeoutSeconds, 0);
   return {
     enabledModels,
     defaultModel,
     allowAllModels,
+    defaultTurnTimeoutSeconds,
     ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
   };
 }
@@ -193,17 +207,19 @@ export class SubagentManager {
       enabledModels: [...this._config.enabledModels],
       defaultModel: this._config.defaultModel,
       allowAllModels: Boolean(this._config.allowAllModels),
+      defaultTurnTimeoutSeconds: this._config.defaultTurnTimeoutSeconds ?? 0,
       ...(this._config.updatedAt ? { updatedAt: this._config.updatedAt } : {}),
     };
   }
 
-  async setModelConfig({ enabledModels, defaultModel, allowAllModels, reset } = {}) {
+  async setModelConfig({ enabledModels, defaultModel, allowAllModels, defaultTurnTimeoutSeconds, reset } = {}) {
     await this.init();
     if (reset) {
       this._config = normalizeModelConfig({
         enabledModels: [...DEFAULT_ENABLED_MODELS],
         defaultModel: DEFAULT_MODEL,
         allowAllModels: false,
+        defaultTurnTimeoutSeconds: 0,
         updatedAt: this.now(),
       });
     } else {
@@ -211,12 +227,22 @@ export class SubagentManager {
         enabledModels: enabledModels !== undefined ? enabledModels : this._config.enabledModels,
         defaultModel: defaultModel !== undefined ? defaultModel : this._config.defaultModel,
         allowAllModels: allowAllModels !== undefined ? allowAllModels : this._config.allowAllModels,
+        defaultTurnTimeoutSeconds: defaultTurnTimeoutSeconds !== undefined
+          ? defaultTurnTimeoutSeconds
+          : (this._config.defaultTurnTimeoutSeconds ?? 0),
         updatedAt: this.now(),
       };
       this._config = normalizeModelConfig(next);
     }
     await this._saveConfig();
     return { ok: true, config: await this.getModelConfig() };
+  }
+
+  _resolveTurnTimeoutMs(turnTimeoutSeconds) {
+    const sec = turnTimeoutSeconds !== undefined
+      ? parseNonNegativeSeconds(turnTimeoutSeconds, 0)
+      : (this._config?.defaultTurnTimeoutSeconds ?? 0);
+    return sec > 0 ? sec * 1000 : 0;
   }
 
   // ---------- types ----------
@@ -453,6 +479,7 @@ export class SubagentManager {
     addDirs,
     systemPrompt,
     timeoutSeconds = 600,
+    turnTimeoutSeconds,
   } = {}) {
     await this.init();
     if (!prompt || typeof prompt !== 'string') throw new Error('prompt is required');
@@ -600,7 +627,7 @@ export class SubagentManager {
     this._agents.set(agentId, rec);
     await this._saveAgent(rec);
 
-    this._startTurn(rec, client, firstPrompt, prompt, timeoutSeconds * 1000);
+    this._startTurn(rec, client, firstPrompt, prompt, this._resolveTurnTimeoutMs(turnTimeoutSeconds));
 
     if (mode === 'sync') {
       const waited = await this.wait({ agents: [agentId], mode: 'all', timeoutSeconds });
@@ -725,11 +752,13 @@ export class SubagentManager {
       });
   }
 
-  async batchInvoke({ tasks, mode = 'async', maxParallel = 6, waitMode = 'all', timeoutSeconds = 600 } = {}) {
+  async batchInvoke({ tasks, mode = 'async', maxParallel = 6, waitMode = 'all', timeoutSeconds = 600, turnTimeoutSeconds } = {}) {
     await this.init();
     if (!Array.isArray(tasks) || tasks.length === 0) throw new Error('tasks must be a non-empty array');
 
-    const settled = await runPool(tasks, maxParallel, (t) => this.invoke({ ...t, mode: 'async', timeoutSeconds }));
+    const settled = await runPool(tasks, maxParallel, (t) =>
+      this.invoke({ ...t, mode: 'async', turnTimeoutSeconds: t.turnTimeoutSeconds ?? turnTimeoutSeconds }),
+    );
     const agents = settled.map((r, i) =>
       r.ok ? r.value : { error: r.error, taskIndex: i, name: tasks[i]?.name },
     );
@@ -742,12 +771,13 @@ export class SubagentManager {
     return { agents };
   }
 
-  async sendMessage({ agent, message, interrupt = false, wait = false, timeoutSeconds = 600 } = {}) {
+  async sendMessage({ agent, message, interrupt = false, wait = false, timeoutSeconds = 600, turnTimeoutSeconds } = {}) {
     await this.init();
     if (!message || typeof message !== 'string') throw new Error('message is required');
     const rec = this._resolveAgent(agent);
     const client = this.backends[rec.backend];
     if (!client) throw new Error(`Backend "${rec.backend}" is not configured`);
+    const turnTimeoutMs = this._resolveTurnTimeoutMs(turnTimeoutSeconds);
 
     if (rec.state === 'running') {
       if (interrupt) {
@@ -759,18 +789,18 @@ export class SubagentManager {
             flag.cancelRequested = true;
           }
           await client.abort(rec.sessionId);
-          this._startTurn(rec, client, message, message, timeoutSeconds * 1000);
+          this._startTurn(rec, client, message, message, turnTimeoutMs);
         } else {
           await client.steer(rec.sessionId, message);
           rec.turns.push({ prompt: `[steer] ${message}`, startedAt: this.now(), endedAt: null, finalText: '', usage: null, reason: 'steered' });
           await this._saveAgent(rec);
         }
       } else {
-        rec.queuedMessages.push({ message, timeoutMs: timeoutSeconds * 1000 });
+        rec.queuedMessages.push({ message, timeoutMs: turnTimeoutMs });
         await this._saveAgent(rec);
       }
     } else {
-      this._startTurn(rec, client, message, message, timeoutSeconds * 1000);
+      this._startTurn(rec, client, message, message, turnTimeoutMs);
     }
 
     if (wait) {

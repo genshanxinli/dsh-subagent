@@ -114,6 +114,8 @@ function render() {
       : `<span class="badge err">后端不可用</span>`;
 
   const enabledCount = allowAll ? allModels.length : enabledSet.size;
+  const turnTimeoutSec = cfg.defaultTurnTimeoutSeconds ?? 0;
+  const timeoutLabel = turnTimeoutSec > 0 ? `${turnTimeoutSec} 秒` : '不限时';
 
   const bannerHtml = state.banner
     ? `<div class="banner ${esc(state.banner.kind)}">${esc(state.banner.text)}</div>`
@@ -215,6 +217,21 @@ function render() {
           <input id="allowAllToggle" type="checkbox" ${allowAll ? 'checked' : ''} ${state.saving ? 'disabled' : ''} />
           <span>允许全部模型（不限制白名单）</span>
         </label>
+      </section>
+
+      <section class="card timeout-bar">
+        <div class="timeout-info">
+          <strong>单轮执行超时：</strong>
+          <span>${esc(timeoutLabel)}</span>
+          <span class="muted">（0 = 不限时；wait_subagents 超时不会中止子智能体）</span>
+        </div>
+        <div class="timeout-controls">
+          <button type="button" class="btn btn-xs ${turnTimeoutSec === 0 ? 'btn-active' : 'btn-ghost'}" data-action="set-timeout" data-sec="0" ${state.saving ? 'disabled' : ''}>不限时</button>
+          <button type="button" class="btn btn-xs ${turnTimeoutSec === 1800 ? 'btn-active' : 'btn-ghost'}" data-action="set-timeout" data-sec="1800" ${state.saving ? 'disabled' : ''}>30 分钟</button>
+          <button type="button" class="btn btn-xs ${turnTimeoutSec === 3600 ? 'btn-active' : 'btn-ghost'}" data-action="set-timeout" data-sec="3600" ${state.saving ? 'disabled' : ''}>1 小时</button>
+          <input id="timeoutInput" type="number" min="0" step="60" class="num-input" value="${esc(turnTimeoutSec)}" ${state.saving ? 'disabled' : ''} />
+          <button type="button" class="btn btn-xs btn-ghost" data-action="apply-timeout" ${state.saving ? 'disabled' : ''}>应用(秒)</button>
+        </div>
       </section>
 
       <main class="groups">${groupsHtml}</main>
@@ -356,6 +373,34 @@ rootEl?.addEventListener('click', async (ev) => {
     await saveConfig(
       { enabledModels: [...nextSet], defaultModel: cfg.defaultModel, allowAllModels: false },
       `已全选 ${provider} 模型`,
+    );
+  } else if (action === 'set-timeout') {
+    const sec = Number(btn.dataset.sec || 0);
+    await saveConfig(
+      {
+        enabledModels: cfg.enabledModels,
+        defaultModel: cfg.defaultModel,
+        allowAllModels: cfg.allowAllModels,
+        defaultTurnTimeoutSeconds: sec,
+      },
+      sec > 0 ? `单轮执行超时已设为 ${sec} 秒` : '单轮执行超时已设为不限时',
+    );
+  } else if (action === 'apply-timeout') {
+    const inp = document.getElementById('timeoutInput');
+    const sec = inp instanceof HTMLInputElement ? Number(inp.value) : 0;
+    if (!Number.isFinite(sec) || sec < 0) {
+      setBanner('error', '超时秒数必须为大于等于 0 的数字（0 表示不限时）');
+      render();
+      return;
+    }
+    await saveConfig(
+      {
+        enabledModels: cfg.enabledModels,
+        defaultModel: cfg.defaultModel,
+        allowAllModels: cfg.allowAllModels,
+        defaultTurnTimeoutSeconds: sec,
+      },
+      sec > 0 ? `单轮执行超时已设为 ${sec} 秒` : '单轮执行超时已设为不限时',
     );
   } else if (action === 'provider-none') {
     const provider = btn.dataset.provider;

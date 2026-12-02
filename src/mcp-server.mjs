@@ -59,7 +59,8 @@ export const TOOLS = [
         },
         defaultModel: { type: 'string', description: 'Default model key in "provider/model" form' },
         allowAllModels: { type: 'boolean', description: 'If true, allow all dsh models instead of only enabledModels' },
-        reset: { type: 'boolean', description: 'Reset to plugin defaults (opendesign/deepseek-v4.1-flash and opendesign/deepseek-v4.1-flash-eco)' },
+        defaultTurnTimeoutSeconds: { type: 'number', description: 'Default per-turn execution timeout in seconds (0 = unlimited, default 0)' },
+        reset: { type: 'boolean', description: 'Reset to plugin defaults (opendesign/deepseek-v4.1-flash, opendesign/deepseek-v4.1-flash-eco, turnTimeout 0)' },
         backend: { type: 'string', enum: ['web', 'headless'], description: 'Optional backend override when loading catalog' },
       },
       additionalProperties: false,
@@ -83,6 +84,7 @@ export const TOOLS = [
         enabledModels: { type: 'array', items: { type: 'string' } },
         defaultModel: { type: 'string' },
         allowAllModels: { type: 'boolean' },
+        defaultTurnTimeoutSeconds: { type: 'number' },
         reset: { type: 'boolean' },
         backend: { type: 'string', enum: ['web', 'headless'] },
       },
@@ -140,7 +142,8 @@ export const TOOLS = [
         approvalPolicy: { type: 'string' },
         addDirs: { type: 'array', items: { type: 'string' } },
         systemPrompt: { type: 'string', description: 'Override preset system prompt' },
-        timeoutSeconds: { type: 'number', description: 'Timeout for sync mode (default 600)' },
+        turnTimeoutSeconds: { type: 'number', description: 'Max execution time per turn in seconds (0 = unlimited, defaults to plugin config 0)' },
+        timeoutSeconds: { type: 'number', description: 'Wait timeout when mode=sync in seconds (default 600; does NOT abort the running subagent)' },
       },
       additionalProperties: false,
     },
@@ -171,13 +174,15 @@ export const TOOLS = [
               backend: { type: 'string', enum: ['auto', 'web', 'headless'] },
               permissionMode: { type: 'string' },
               systemPrompt: { type: 'string' },
+              turnTimeoutSeconds: { type: 'number', description: 'Max execution time per turn in seconds (0 = unlimited)' },
             },
           },
         },
         mode: { type: 'string', enum: ['async', 'sync'], description: 'async (default) or sync (waits per waitMode)' },
         maxParallel: { type: 'number', description: 'Max concurrent session creations (default 6)' },
         waitMode: { type: 'string', enum: ['any', 'all'], description: 'Used when mode=sync (default all)' },
-        timeoutSeconds: { type: 'number', description: 'Timeout when mode=sync (default 600)' },
+        turnTimeoutSeconds: { type: 'number', description: 'Default per-turn execution timeout in seconds for spawned tasks (0 = unlimited)' },
+        timeoutSeconds: { type: 'number', description: 'Wait timeout when mode=sync in seconds (default 600; does NOT abort running subagents)' },
       },
       additionalProperties: false,
     },
@@ -193,7 +198,8 @@ export const TOOLS = [
         message: { type: 'string' },
         interrupt: { type: 'boolean', description: 'If running, steer immediately (true) or queue (false, default)' },
         wait: { type: 'boolean', description: 'Wait for the resulting turn to finish' },
-        timeoutSeconds: { type: 'number' },
+        turnTimeoutSeconds: { type: 'number', description: 'Max execution time for this turn in seconds (0 = unlimited)' },
+        timeoutSeconds: { type: 'number', description: 'Wait timeout when wait=true in seconds (default 600; does NOT abort running subagent)' },
       },
       additionalProperties: false,
     },
@@ -206,7 +212,7 @@ export const TOOLS = [
       properties: {
         agents: { type: 'array', items: { type: 'string' }, description: 'agentIds or names; omit to wait on all running subagents' },
         mode: { type: 'string', enum: ['any', 'all'], description: 'default all' },
-        timeoutSeconds: { type: 'number', description: 'default 600' },
+        timeoutSeconds: { type: 'number', description: 'Max seconds to block this wait call (default 600; returning timedOut:true leaves subagents running)' },
       },
       additionalProperties: false,
     },
@@ -298,7 +304,8 @@ export function createMcpServer({ manager = createDefaultManager(), notify } = {
           args.reset !== undefined ||
           args.enabledModels !== undefined ||
           args.defaultModel !== undefined ||
-          args.allowAllModels !== undefined
+          args.allowAllModels !== undefined ||
+          args.defaultTurnTimeoutSeconds !== undefined
         ) {
           await manager.setModelConfig(args);
         }

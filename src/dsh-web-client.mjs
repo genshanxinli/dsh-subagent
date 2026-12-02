@@ -351,15 +351,17 @@ export class DshWebClient {
   /**
    * Submit a prompt (queue mode) and drive a session/wait long-poll loop.
    * Returns {turnId, done}; `done` resolves to {finalText, usage, reason, inputRequired?, error?}.
+   * Pass timeoutMs <= 0 (default 0) for unlimited turn execution time.
    */
-  async sendPrompt(sessionId, text, { onEvent, timeoutMs = 600000, pollMs = 25000, graceMs = 20000 } = {}) {
+  async sendPrompt(sessionId, text, { onEvent, timeoutMs = 0, pollMs = 25000, graceMs = 20000 } = {}) {
     await this._ensureAuth();
     const emit = (ev) => { try { onEvent?.(ev); } catch { /* listener errors never break the loop */ } };
     const state0 = await this.rpc('session', 'state', { request: { sessionId } });
     const baseline = state0.cursor ?? -1;
     const accepted = await this._prompt(sessionId, text, 'queue');
     const turnId = accepted.requestId;
-    const deadline = Date.now() + timeoutMs;
+    const hasTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+    const deadline = hasTimeout ? Date.now() + timeoutMs : Infinity;
 
     const done = (async () => {
       let lastSeq = baseline;
@@ -371,14 +373,14 @@ export class DshWebClient {
       emit({ type: 'status', state: 'queued', turnId });
       try {
         for (;;) {
-          const remaining = deadline - Date.now();
-          if (remaining <= 0) {
+          const remaining = hasTimeout ? deadline - Date.now() : pollMs;
+          if (hasTimeout && remaining <= 0) {
             await this.abort(sessionId).catch(() => {});
             emit({ type: 'error', message: 'timeout' });
             return { finalText, usage, reason: 'timeout', error: 'timeout' };
           }
           const w = await this.rpc('session', 'wait', {
-            request: { sessionId, timeoutMs: Math.max(1, Math.min(pollMs, remaining)) },
+            request: { sessionId, timeoutMs: hasTimeout ? Math.max(1, Math.min(pollMs, remaining)) : pollMs },
           });
           const events = (await this._page(sessionId)).filter((e) => e.seq > lastSeq);
           for (const ev of events) {

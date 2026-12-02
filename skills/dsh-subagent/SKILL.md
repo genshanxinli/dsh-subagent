@@ -26,7 +26,7 @@ Every `agent` argument accepts an agentId or a unique name.
 - `define_type {name, description, systemPrompt, provider?, model?, reasoningEffort?, permissionMode?, isolation?:"none"|"worktree", readOnly?}`; persisted across sessions.
 
 ## 4. Dispatch
-- Single: `invoke {prompt, type?, name?, mode?:"async"|"sync", cwd?, isolation?, provider?, model?, reasoningEffort?, backend?, timeoutSeconds?, addDirs?[]}`. Async returns `{agentId, webUrl, state}`; sync adds `finalText`, `usage`.
+- Single: `invoke {prompt, type?, name?, mode?:"async"|"sync", cwd?, isolation?, provider?, model?, reasoningEffort?, backend?, turnTimeoutSeconds?, timeoutSeconds?, addDirs?[]}`. Async returns `{agentId, webUrl, state}`; sync adds `finalText`, `usage`. `turnTimeoutSeconds` defaults to `0` (unlimited per-turn execution, configurable via `configure_models` or `DSH_TURN_TIMEOUT_SECONDS`); `timeoutSeconds` (default `600`) only bounds waiting.
 - Parallel: `batch_invoke {tasks:[{prompt, type?, name?, model?, ...}], mode?, maxParallel?}` → `{agents:[...]}`.
 - Prompts must be self-contained (goal, paths, constraints, output format). Give names for easy reference.
 - Always tell the user the `webUrl`.
@@ -38,7 +38,7 @@ Every `agent` argument accepts an agentId or a unique name.
 - running + `interrupt:false` → queued for after the current turn.
 
 ## 6. Wait and observe
-- `wait_subagents {agents?, mode?:"any"|"all", timeoutSeconds?=600}` → `{done:[results], pending:[ids], timedOut}`. Event-driven, no polling. On `timedOut`, call it again or steer.
+- `wait_subagents {agents?, mode?:"any"|"all", timeoutSeconds?=600}` → `{done:[results], pending:[ids], timedOut}`. Event-driven, no polling. On `timedOut`, the subagent keeps running — call `wait_subagents` again or steer.
 - `inspect_subagent {agent, events?:n, messages?:bool}` for a one-off look (state, last text, tool calls, tokens, model, `webUrl`). Never loop it.
 - `manage_subagents` actions: `list`, `status`, `inspect`, `cancel`, `kill`, `kill_all`, `set_model`, `archive`, `cleanup`.
 
