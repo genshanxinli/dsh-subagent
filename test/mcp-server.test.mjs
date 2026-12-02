@@ -1,0 +1,132 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createMcpServer, TOOLS } from '../src/mcp-server.mjs';
+import { SubagentManager } from '../src/subagent-manager.mjs';
+
+const SERVER_PATH = fileURLToPath(new URL('../src/mcp-server.mjs', import.meta.url));
+
+function makeStubManager(home) {
+  const web = {
+    kind: 'web',
+    async available() { return { ok: true, reachable: true, authenticated: true, url: 'http://127.0.0.1:3080', modelsCount: 1 }; },
+    async listModels() { return [{ provider: 'opendesign', model: 'deepseek-v4.1-flash-eco', name: 'Flash', reasoningEfforts: ['low'], default: true }]; },
+    async createSession() { return { sessionId: 's-1', webUrl: 'http://127.0.0.1:3080/?session=s-1' }; },
+    sendPrompt(_sid, text, { onEvent }) {
+      const done = new Promise((r) => setTimeout(() => {
+        onEvent?.({ type: 'tool_call', id: '1', name: 'bash', status: 'started' });
+        onEvent?.({ type: 'text', delta: `ok:${text.slice(-10)}` });
+        r({ finalText: `ok:${text.slice(-10)}`, reason: 'completed' });
+      }, 15));
+      return Promise.resolve({ turnId: 't-1', done });
+    },
+    async getState() { return { state: 'idle' }; },
+    async abort() {},
+    async close() {},
+  };
+  return new SubagentManager({ home, backends: { web } });
+}
+
+test('createMcpServer handles initialize, tools/list, tools/call, and progress notifications', async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-'));
+  try {
+    const notifications = [];
+    const srv = createMcpServer({
+      manager: makeStubManager(tmp),
+      notify: (method, params) => notifications.push({ method, params }),
+    });
+
+    const init = await srv.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
+    assert.equal(init.result.protocolVersion, '2025-03-26');
+    assert.equal(init.result.serverInfo.name, 'dsh-subagent');
+
+    const list = await srv.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
+    assert.equal(list.result.tools.length, 12);
+    assert.equal(TOOLS.length, 12);
+
+    const inv = await srv.handleMessage({
+      jsonrpc: '2.0', id: 3, method: 'tools/call',
+      params: { name: 'invoke', arguments: { prompt: 'hello world', name: 'w1' } },
+    });
+    const invData = JSON.parse(inv.result.content[0].text);
+    assert.equal(invData.name, 'w1');
+    assert.equal(invData.state, 'running');
+
+    const waitRes = await srv.handleMessage({
+      jsonrpc: '2.0', id: 4, method: 'tools/call',
+      params: { name: 'wait_subagents', arguments: { agents: ['w1'] }, _meta: { progressToken: 'pt-1' } },
+    });
+    const waitData = JSON.parse(waitRes.result.content[0].text);
+    assert.equal(waitData.done.length, 1);
+    assert.equal(waitData.done[0].state, 'done');
+    assert.ok(notifications.some((n) => n.method === 'notifications/progress' && n.params.progressToken === 'pt-1'));
+
+    const errRes = await srv.handleMessage({
+      jsonrpc: '2.0', id: 5, method: 'tools/call',
+      params: { name: 'unknown_tool', arguments: {} },
+    });
+    assert.equal(errRes.result.isError, true);
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('stdio JSON-RPC lifecycle via child process (newline + Content-Length)', async () => {
+  const child = spawn(process.execPath, [SERVER_PATH], {
+    env: { ...process.env, DSH_SUBAGENT_HOME: os.tmpdir() },
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+
+  const lines = [];
+  let buf = '';
+  const waiters = [];
+  child.stdout.on('data', (d) => {
+    buf += d.toString('utf8');
+    let nl;
+    while ((nl = buf.indexOf('\n')) !== -1) {
+      const l = buf.slice(0, nl).trim();
+      buf = buf.slice(nl + 1);
+      if (l) {
+        const msg = JSON.parse(l);
+        if (waiters.length) waiters.shift()(msg);
+        else lines.push(msg);
+      }
+    }
+  });
+  const nextMsg = () => lines.length ? Promise.resolve(lines.shift()) : new Promise((r) => waiters.push(r));
+
+  child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
+  const r1 = await nextMsg();
+  assert.equal(r1.id, 1);
+  assert.equal(r1.result.serverInfo.name, 'dsh-subagent');
+
+  // Content-Length framing
+  const payload = JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'list_types', arguments: {} } });
+  child.stdin.write(`Content-Length: ${Buffer.byteLength(payload)}\r\n\r\n${payload}`);
+  const r2 = await nextMsg();
+  assert.equal(r2.id, 2);
+  const types = JSON.parse(r2.result.content[0].text);
+  assert.ok(types.some((t) => t.name === 'coder'));
+
+  child.stdin.end();
+  await new Promise((r) => child.on('close', r));
+});
+
+test('--cli mode executes list_types cleanly', async () => {
+  const out = await new Promise((resolve, reject) => {
+    const p = spawn(process.execPath, [SERVER_PATH, '--cli', 'list_types', '{}'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const chunks = [];
+    p.stdout.on('data', (d) => chunks.push(d));
+    p.on('error', reject);
+    p.on('close', (code) => {
+      if (code !== 0) reject(new Error(`exit ${code}`));
+      else resolve(Buffer.concat(chunks).toString('utf8'));
+    });
+  });
+  const types = JSON.parse(out);
+  assert.ok(Array.isArray(types) && types.length >= 8);
+});

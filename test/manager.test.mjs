@@ -1,0 +1,237 @@
+import { test, beforeEach, afterEach } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { SubagentManager } from '../src/subagent-manager.mjs';
+import { WorktreeManager, git } from '../src/worktree-manager.mjs';
+
+function makeMockBackend(kind, { ok = true, reachable = false, authenticated = false, url = 'http://127.0.0.1:3080', delayMs = 20 } = {}) {
+  const sessions = new Map();
+  let counter = 0;
+  return {
+    kind,
+    _ok: ok,
+    _reachable: reachable,
+    _authenticated: authenticated,
+    calls: [],
+    async available() {
+      return this._ok
+        ? { ok: true, reachable: true, authenticated: true, url, modelsCount: 2 }
+        : { ok: false, reachable: this._reachable, authenticated: this._authenticated, url, reason: `${kind} unavailable` };
+    },
+    async connect({ launchUrl }) {
+      this._ok = true;
+      this._authenticated = true;
+      return { ok: true, baseUrl: url, authenticated: true, launchUrl };
+    },
+    async listModels() {
+      return [
+        { provider: 'opendesign', model: 'deepseek-v4.1-flash-eco', name: 'Flash Eco', reasoningEfforts: ['low', 'medium'], default: true },
+        { provider: 'opendesign', model: 'deepseek-reasoner', name: 'Reasoner', reasoningEfforts: ['medium', 'high'] },
+      ];
+    },
+    async createSession(opts) {
+      this.calls.push({ op: 'createSession', opts });
+      const sessionId = `${kind}-sess-${++counter}`;
+      sessions.set(sessionId, { opts, turns: [], aborted: false });
+      return {
+        sessionId,
+        ...(kind === 'web' ? { webUrl: `${url}/?session=${sessionId}` } : {}),
+        model: opts.model ? { provider: opts.provider || 'opendesign', model: opts.model, reasoningEffort: opts.reasoningEffort } : null,
+      };
+    },
+    sendPrompt(sessionId, text, { onEvent }) {
+      this.calls.push({ op: 'sendPrompt', sessionId, text });
+      const s = sessions.get(sessionId);
+      s.aborted = false;
+      const turnId = `turn-${s.turns.length + 1}`;
+      s.turns.push(text);
+      const done = new Promise((resolve) => {
+        setTimeout(() => {
+          if (s.aborted) {
+            resolve({ finalText: '', reason: 'aborted' });
+            return;
+          }
+          onEvent?.({ type: 'tool_call', id: 'tc1', name: 'read_file', input: { path: 'a.txt' }, status: 'started' });
+          onEvent?.({ type: 'tool_call', id: 'tc1', status: 'done', output: 'ok' });
+          onEvent?.({ type: 'text', delta: `reply:${text.slice(-20)}` });
+          onEvent?.({ type: 'usage', usage: { inputTokens: 10, outputTokens: 5 } });
+          resolve({ finalText: `reply:${text.slice(-20)}`, usage: { inputTokens: 10, outputTokens: 5 }, reason: 'completed' });
+        }, delayMs);
+      });
+      return Promise.resolve({ turnId, done });
+    },
+    async steer(sessionId, text) {
+      this.calls.push({ op: 'steer', sessionId, text });
+      return { accepted: true };
+    },
+    async abort(sessionId) {
+      this.calls.push({ op: 'abort', sessionId });
+      const s = sessions.get(sessionId);
+      if (s) s.aborted = true;
+    },
+    async setModel(sessionId, modelCfg) {
+      this.calls.push({ op: 'setModel', sessionId, modelCfg });
+      return modelCfg;
+    },
+    async getState(sessionId) {
+      return { state: sessions.has(sessionId) ? 'idle' : 'unknown' };
+    },
+    async getMessages(sessionId) {
+      const s = sessions.get(sessionId);
+      return (s?.turns || []).map((t, i) => ({ seq: i + 1, text: t }));
+    },
+    async close(sessionId) {
+      this.calls.push({ op: 'close', sessionId });
+    },
+  };
+}
+
+let tmp;
+beforeEach(async () => {
+  tmp = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'mgr-')));
+});
+afterEach(async () => {
+  await fs.rm(tmp, { recursive: true, force: true });
+});
+
+test('types: built-in presets + custom defineType persists across instances', async () => {
+  const web = makeMockBackend('web');
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+  const builtins = await mgr.listTypes();
+  assert.ok(builtins.some((t) => t.name === 'coder' && t.isolation === 'worktree'));
+  assert.ok(builtins.some((t) => t.name === 'explorer' && t.readOnly === true));
+
+  await mgr.defineType({ name: 'sec', description: 'Security audit', systemPrompt: 'Audit carefully', readOnly: true });
+  const mgr2 = new SubagentManager({ home: tmp, backends: { web } });
+  const types2 = await mgr2.listTypes();
+  assert.ok(types2.some((t) => t.name === 'sec' && t.readOnly === true));
+  await mgr2.deleteType('sec');
+  await assert.rejects(() => mgr2.deleteType('coder'));
+});
+
+test('backend routing: auto prefers web, falls back to headless with notice, explicit web errors', async () => {
+  const web = makeMockBackend('web', { ok: false, reachable: true, authenticated: false });
+  const headless = makeMockBackend('headless', { ok: true });
+  const mgr = new SubagentManager({ home: tmp, backends: { web, headless } });
+
+  await assert.rejects(() => mgr.invoke({ prompt: 'hi', backend: 'web' }), /dsh_connect/);
+
+  const res = await mgr.invoke({ prompt: 'hi', mode: 'sync' });
+  assert.equal(res.backend, 'headless');
+  assert.ok(res.warnings.some((w) => w.includes('dsh_connect')));
+
+  await mgr.connectWeb({ launchUrl: 'http://127.0.0.1:3080/?token=abc' });
+  const res2 = await mgr.invoke({ prompt: 'hi2', mode: 'sync' });
+  assert.equal(res2.backend, 'web');
+  assert.ok(res2.webUrl.includes('http://127.0.0.1:3080/?session='));
+});
+
+test('invoke prepends subagent_instructions and supports batch_invoke + wait any/all', async () => {
+  const web = makeMockBackend('web', { delayMs: 30 });
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  const batch = await mgr.batchInvoke({
+    tasks: [
+      { prompt: 'task-one', name: 't1', type: 'explorer' },
+      { prompt: 'task-two', name: 't2', type: 'fast' },
+    ],
+    mode: 'async',
+  });
+  assert.equal(batch.agents.length, 2);
+  const firstCall = web.calls.find((c) => c.op === 'sendPrompt');
+  assert.match(firstCall.text, /<subagent_instructions role="explorer">/);
+
+  const anyRes = await mgr.wait({ agents: ['t1', 't2'], mode: 'any' });
+  assert.ok(anyRes.done.length >= 1);
+
+  const allRes = await mgr.wait({ agents: ['t1', 't2'], mode: 'all' });
+  assert.equal(allRes.done.length, 2);
+  assert.equal(allRes.timedOut, false);
+});
+
+test('send_message: idle continuation, queued while running, steer with interrupt', async () => {
+  const web = makeMockBackend('web', { delayMs: 40 });
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  const a = await mgr.invoke({ prompt: 'first', name: 'worker', mode: 'async' });
+  // Queue while running
+  const q = await mgr.sendMessage({ agent: 'worker', message: 'queued-msg', interrupt: false });
+  assert.equal(q.queued, 1);
+  // Wait for both initial + queued turn to complete
+  await mgr.wait({ agents: [a.agentId], mode: 'all' });
+  const info = await mgr.inspect('worker', { messages: true });
+  assert.equal(info.turns.length, 2);
+  assert.equal(info.state, 'done');
+
+  // Steer while running
+  await mgr.sendMessage({ agent: 'worker', message: 'turn3' });
+  await mgr.sendMessage({ agent: 'worker', message: 'steer-now', interrupt: true });
+  assert.ok(web.calls.some((c) => c.op === 'steer' && c.text === 'steer-now'));
+  await mgr.wait({ agents: [a.agentId], mode: 'all' });
+});
+
+test('manage_subagents: list, set_model, cancel, kill, kill_all', async () => {
+  const web = makeMockBackend('web', { delayMs: 80 });
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  const a1 = await mgr.invoke({ prompt: 'p1', name: 'a1' });
+  const sw = await mgr.manage({ action: 'set_model', agent: 'a1', model: 'deepseek-reasoner', reasoningEffort: 'high' });
+  assert.equal(sw.model.model, 'deepseek-reasoner');
+  assert.ok(sw.warning);
+
+  const c = await mgr.manage({ action: 'cancel', agent: a1.agentId });
+  assert.equal(c.state, 'cancelled');
+
+  await mgr.invoke({ prompt: 'p2', name: 'a2' });
+  const ka = await mgr.manage({ action: 'kill_all' });
+  assert.equal(ka.killedCount, 1);
+  assert.equal((await mgr.manage({ action: 'list' })).total, 1); // a1 not archived, a2 killed/archived
+});
+
+test('worktree isolation: create, diff, merge_check, land, cleanup + non-git fallback', async () => {
+  const repo = path.join(tmp, 'repo');
+  await fs.mkdir(repo);
+  await git(['init', '-q', '-b', 'main'], repo);
+  await git(['config', 'user.name', 't'], repo);
+  await git(['config', 'user.email', 't@t'], repo);
+  await fs.writeFile(path.join(repo, 'f.txt'), 'base\n');
+  await git(['add', '-A'], repo);
+  await git(['commit', '-qm', 'init'], repo);
+
+  const web = makeMockBackend('web', { delayMs: 10 });
+  const wm = new WorktreeManager({ root: path.join(tmp, 'wts') });
+  const mgr = new SubagentManager({ home: tmp, backends: { web }, worktrees: wm });
+
+  const a = await mgr.invoke({ prompt: 'code', type: 'coder', cwd: repo, mode: 'sync' });
+  assert.ok(a.worktree?.path);
+  await fs.writeFile(path.join(a.worktree.path, 'added.txt'), 'hello\n');
+
+  const d = await mgr.worktree({ action: 'diff', agent: a.agentId });
+  assert.match(d.patch, /\+hello/);
+  const mc = await mgr.worktree({ action: 'merge_check', agent: a.agentId });
+  assert.equal(mc.clean, true);
+  const landed = await mgr.worktree({ action: 'land', agent: a.agentId, strategy: 'merge', message: 'land test' });
+  assert.equal(landed.ok, true);
+  assert.equal(await fs.readFile(path.join(repo, 'added.txt'), 'utf8'), 'hello\n');
+  await mgr.worktree({ action: 'cleanup', agent: a.agentId });
+
+  // Non-git dir falls back cleanly with warning
+  const nonGit = path.join(tmp, 'nongit');
+  await fs.mkdir(nonGit);
+  const b = await mgr.invoke({ prompt: 'code', isolation: 'worktree', cwd: nonGit, mode: 'sync' });
+  assert.ok(b.warnings.some((w) => w.includes('Not a git repository')));
+});
+
+test('rehydration marks stale running agents as error', async () => {
+  await fs.mkdir(path.join(tmp, 'agents'), { recursive: true });
+  await fs.writeFile(
+    path.join(tmp, 'agents', 'dsh-stale.json'),
+    JSON.stringify({ agentId: 'dsh-stale', name: 'stale', state: 'running', backend: 'headless', turns: [], toolCalls: [], events: [], queuedMessages: [] }),
+  );
+  const mgr = new SubagentManager({ home: tmp, backends: { web: makeMockBackend('web') } });
+  const info = await mgr.inspect('stale');
+  assert.equal(info.state, 'error');
+  assert.match(info.error, /exited/);
+});

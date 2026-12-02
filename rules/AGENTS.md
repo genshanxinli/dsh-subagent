@@ -1,0 +1,32 @@
+# dsh-subagent (DeepSeek Harness subagents)
+
+MCP server `dsh-subagent` drives the user's `dsh` (DeepSeek Harness) as subagents. 12 tools:
+`dsh_status`, `dsh_connect`, `list_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
+Full runbook: skill `dsh-subagent`.
+
+## Prefer these tools when
+- The user names a DeepSeek Harness model/provider/`reasoningEffort` (`low|medium|high|max`).
+- The user wants to reuse their running `dsh web` and watch subagents live in the Web UI.
+- Work fans out in parallel (`batch_invoke`) or is cheap/long/noisy (use type `fast`/`explorer`).
+- Writing agents need git isolation plus diff/land review.
+
+Otherwise use Antigravity's native subagents.
+
+## Workflow
+1. `dsh_status` once per session (web vs headless; headless fallback is automatic).
+2. Pick a type (`list_types`; built-ins: `general`, `explorer`, `coder`, `reviewer`, `debugger`, `tester`, `planner`, `fast`) and optionally a model (`list_models`).
+3. `invoke` (async default; `mode:"sync"` for short tasks) or `batch_invoke` for N independent tasks.
+4. Give every subagent a self-contained prompt: goal, paths, constraints, expected concise output.
+5. **Share the returned `webUrl` with the user** so they can watch live.
+6. Block with `wait_subagents` (`mode:"all"` or `"any"`).
+7. Steer with `send_message` (`interrupt:true` redirects a running agent; `false` queues; idle agent starts a new turn).
+
+## Hygiene (critical)
+- **Never poll `inspect_subagent` in a loop**; use `wait_subagents`. Inspect only for a one-off peek or debugging.
+- Parallel agents that write files: `workspace:"worktree"`/`isolation:"worktree"` (default for `coder`). Never let two agents edit the same checkout.
+- Review before merging: `worktree(action:"diff")` → `merge_check` → `land` (`strategy`: `merge|squash|cherry-pick|patch`) → `cleanup`. Show the diff summary to the user; do not land unreviewed work.
+- `dsh web` running but unauthenticated: ask the user for their `dsh web` launch URL, then `dsh_connect`. Never bypass, guess, or scrape credentials/tokens.
+- State `input-required`/approval wait: tell the user to approve in the Web UI, or `send_message`; don't spin.
+- `manage_subagents(action:"set_model")` changes a running agent's model; `cancel`/`kill`/`archive`/`cleanup` end them. Clean up finished worktrees.
+- Non-git cwd: worktree isolation falls back to the shared cwd; run writers serially there.
+- Keep returned reports concise; summarize for the user rather than pasting raw output.

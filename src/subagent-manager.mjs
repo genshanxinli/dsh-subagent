@@ -1,0 +1,799 @@
+// SubagentManager: type registry, persisted store, web/headless backend routing,
+// parallel batching, EventEmitter-based wait, steering, and git worktree integration.
+import { randomUUID } from 'node:crypto';
+import { EventEmitter } from 'node:events';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { BUILTIN_PRESET_MAP, BUILTIN_PRESETS } from './presets.mjs';
+import { NotAGitRepoError } from './worktree-manager.mjs';
+
+const TERMINAL_OR_READY = new Set(['done', 'idle', 'error', 'cancelled', 'input-required']);
+const MAX_EVENTS = 200;
+
+async function writeJsonAtomic(filePath, data) {
+  await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+  await fs.rename(tmp, filePath);
+}
+
+async function runPool(items, concurrency, fn) {
+  const limit = Math.max(1, Math.min(concurrency || 6, items.length || 1));
+  const results = new Array(items.length);
+  let idx = 0;
+  await Promise.all(
+    Array.from({ length: limit }, async () => {
+      while (idx < items.length) {
+        const i = idx++;
+        try {
+          results[i] = { ok: true, value: await fn(items[i], i) };
+        } catch (err) {
+          results[i] = { ok: false, error: err?.message || String(err) };
+        }
+      }
+    }),
+  );
+  return results;
+}
+
+export class SubagentManager {
+  constructor({
+    home = process.env.DSH_SUBAGENT_HOME || path.join(os.homedir(), '.dsh-subagent'),
+    backends = {},
+    worktrees,
+    defaultBackend = process.env.DSH_BACKEND || 'auto',
+    now = () => Date.now(),
+  } = {}) {
+    this.home = home;
+    this.backends = backends;
+    this.worktrees = worktrees;
+    this.defaultBackend = defaultBackend;
+    this.now = now;
+    this._types = new Map();
+    this._agents = new Map();
+    this._activeTurns = new Map(); // agentId -> { cancelRequested }
+    this._events = new EventEmitter();
+    this._events.setMaxListeners(100);
+    this._initPromise = null;
+  }
+
+  async init() {
+    if (!this._initPromise) {
+      this._initPromise = this._loadFromDisk();
+    }
+    return this._initPromise;
+  }
+
+  async _loadFromDisk() {
+    try {
+      const raw = await fs.readFile(path.join(this.home, 'types.json'), 'utf8');
+      const list = JSON.parse(raw);
+      if (Array.isArray(list)) {
+        for (const t of list) {
+          if (t?.name) this._types.set(t.name, { ...t, builtIn: false });
+        }
+      }
+    } catch {
+      /* no custom types yet */
+    }
+
+    const agentsDir = path.join(this.home, 'agents');
+    let files = [];
+    try {
+      files = await fs.readdir(agentsDir);
+    } catch {
+      return;
+    }
+    for (const f of files) {
+      if (!f.endsWith('.json')) continue;
+      try {
+        const rec = JSON.parse(await fs.readFile(path.join(agentsDir, f), 'utf8'));
+        if (!rec?.agentId) continue;
+        if (rec.state === 'running') {
+          rec.state = 'error';
+          rec.error = rec.error || 'Previous subagent runner exited before turn completed';
+          rec.updatedAt = this.now();
+          await this._saveAgent(rec);
+        }
+        this._agents.set(rec.agentId, rec);
+      } catch {
+        /* ignore corrupt record */
+      }
+    }
+  }
+
+  async _saveTypes() {
+    const custom = [...this._types.values()].map(({ builtIn: _b, ...rest }) => rest);
+    await writeJsonAtomic(path.join(this.home, 'types.json'), custom);
+  }
+
+  async _saveAgent(rec) {
+    await writeJsonAtomic(path.join(this.home, 'agents', `${rec.agentId}.json`), rec);
+  }
+
+  // ---------- types ----------
+  async defineType(def) {
+    await this.init();
+    if (!def?.name || typeof def.name !== 'string') throw new Error('type name is required');
+    if (!def?.description || typeof def.description !== 'string') throw new Error('type description is required');
+    if (!def?.systemPrompt || typeof def.systemPrompt !== 'string') throw new Error('type systemPrompt is required');
+    const clean = {
+      name: def.name.trim(),
+      description: def.description,
+      systemPrompt: def.systemPrompt,
+      ...(def.provider ? { provider: def.provider } : {}),
+      ...(def.model ? { model: def.model } : {}),
+      ...(def.reasoningEffort ? { reasoningEffort: def.reasoningEffort } : {}),
+      ...(def.permissionMode ? { permissionMode: def.permissionMode } : {}),
+      isolation: def.isolation || 'none',
+      readOnly: Boolean(def.readOnly),
+      builtIn: false,
+    };
+    this._types.set(clean.name, clean);
+    await this._saveTypes();
+    return { ok: true, type: clean };
+  }
+
+  async listTypes() {
+    await this.init();
+    const merged = new Map();
+    for (const p of BUILTIN_PRESETS) merged.set(p.name, { ...p });
+    for (const [k, v] of this._types.entries()) merged.set(k, { ...v });
+    return [...merged.values()];
+  }
+
+  async deleteType(name) {
+    await this.init();
+    if (!this._types.has(name)) {
+      if (BUILTIN_PRESET_MAP.has(name)) throw new Error(`Cannot delete built-in type "${name}"`);
+      throw new Error(`Unknown custom type "${name}"`);
+    }
+    this._types.delete(name);
+    await this._saveTypes();
+    return { ok: true, name };
+  }
+
+  _getType(name = 'general') {
+    if (this._types.has(name)) return this._types.get(name);
+    if (BUILTIN_PRESET_MAP.has(name)) return BUILTIN_PRESET_MAP.get(name);
+    throw new Error(`Unknown subagent type "${name}". Call list_types to see available types.`);
+  }
+
+  // ---------- backend helpers ----------
+  async connectWeb(opts = {}) {
+    if (!this.backends.web) throw new Error('Web backend is not configured');
+    return this.backends.web.connect(opts);
+  }
+
+  async status() {
+    await this.init();
+    const [web, headless] = await Promise.all([
+      this.backends.web ? this.backends.web.available() : Promise.resolve({ ok: false, reason: 'not configured' }),
+      this.backends.headless ? this.backends.headless.available() : Promise.resolve({ ok: false, reason: 'not configured' }),
+    ]);
+    const all = [...this._agents.values()].filter((a) => !a.archived);
+    const activeAgents = all.filter((a) => a.state === 'running').length;
+    return {
+      web,
+      headless,
+      activeAgents,
+      totalAgents: all.length,
+      defaultBackend: this.defaultBackend,
+    };
+  }
+
+  async listModels({ backend } = {}) {
+    if (backend === 'web') {
+      if (!this.backends.web) throw new Error('Web backend is not configured');
+      return { backend: 'web', models: await this.backends.web.listModels() };
+    }
+    if (backend === 'headless') {
+      if (!this.backends.headless) throw new Error('Headless backend is not configured');
+      return { backend: 'headless', models: await this.backends.headless.listModels() };
+    }
+    if (this.backends.web) {
+      const av = await this.backends.web.available();
+      if (av.ok) return { backend: 'web', models: await this.backends.web.listModels() };
+    }
+    if (this.backends.headless) {
+      return { backend: 'headless', models: await this.backends.headless.listModels() };
+    }
+    throw new Error('No backend available to list models');
+  }
+
+  async _selectBackend(requested = this.defaultBackend) {
+    const mode = requested || 'auto';
+    if (mode === 'web') {
+      const web = this.backends.web;
+      if (!web) throw new Error('Web backend is not configured');
+      const av = await web.available();
+      if (!av.ok) {
+        const hint = av.reachable && !av.authenticated
+          ? `dsh web is running at ${av.url} but unauthenticated. Ask the user for the launch URL and call dsh_connect.`
+          : av.reason || 'dsh web is unavailable';
+        throw new Error(hint);
+      }
+      return { client: web, kind: 'web', notice: null };
+    }
+    if (mode === 'headless') {
+      const hl = this.backends.headless;
+      if (!hl) throw new Error('Headless backend is not configured');
+      const av = await hl.available();
+      if (!av.ok) throw new Error(av.reason || 'dsh headless is unavailable');
+      return { client: hl, kind: 'headless', notice: null };
+    }
+    // auto
+    const web = this.backends.web;
+    let webAv = null;
+    if (web) {
+      webAv = await web.available();
+      if (webAv.ok) return { client: web, kind: 'web', notice: null };
+    }
+    const hl = this.backends.headless;
+    if (hl) {
+      const hlAv = await hl.available();
+      if (hlAv.ok) {
+        const notice = webAv?.reachable && !webAv?.authenticated
+          ? `Fell back to headless: dsh web at ${webAv.url} is unauthenticated (call dsh_connect with launchUrl for live Web UI).`
+          : `Fell back to headless (${webAv?.reason || 'web unavailable'}).`;
+        return { client: hl, kind: 'headless', notice };
+      }
+    }
+    throw new Error(`No dsh backend available. Web: ${webAv?.reason || 'n/a'}`);
+  }
+
+  _resolveAgent(idOrName) {
+    if (!idOrName || typeof idOrName !== 'string') throw new Error('agent id or name is required');
+    if (this._agents.has(idOrName)) return this._agents.get(idOrName);
+    const matches = [...this._agents.values()].filter((a) => !a.archived && a.name === idOrName);
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      // Prefer running, else most recently updated
+      const running = matches.filter((a) => a.state === 'running');
+      if (running.length === 1) return running[0];
+      matches.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      return matches[0];
+    }
+    throw new Error(`Subagent not found: "${idOrName}"`);
+  }
+
+  // ---------- invoke / turns ----------
+  async invoke({
+    prompt,
+    type = 'general',
+    name,
+    role,
+    mode = 'async',
+    cwd = process.cwd(),
+    workspace,
+    isolation,
+    provider,
+    model,
+    reasoningEffort,
+    backend = this.defaultBackend,
+    permissionMode,
+    approvalPolicy,
+    addDirs,
+    systemPrompt,
+    timeoutSeconds = 600,
+  } = {}) {
+    await this.init();
+    if (!prompt || typeof prompt !== 'string') throw new Error('prompt is required');
+
+    const preset = this._getType(type);
+    const agentId = `dsh-${randomUUID().slice(0, 8)}`;
+    const agentName = name || `${preset.name}-${agentId.slice(4, 8)}`;
+    const existingActive = [...this._agents.values()].find(
+      (a) => !a.archived && a.name === agentName && a.state === 'running',
+    );
+    if (existingActive) {
+      throw new Error(`An active subagent named "${agentName}" (${existingActive.agentId}) is already running`);
+    }
+
+    const { client, kind, notice } = await this._selectBackend(backend);
+    const warnings = [];
+    if (notice) warnings.push(notice);
+
+    // Workspace isolation
+    const effIso = isolation || workspace || preset.isolation || 'none';
+    let effCwd = cwd || process.cwd();
+    let worktreeInfo = null;
+    if (effIso === 'worktree' || effIso === 'share' || effIso === 'branch') {
+      if (!this.worktrees) {
+        warnings.push('WorktreeManager not configured; using shared cwd');
+      } else {
+        try {
+          worktreeInfo = await this.worktrees.create({ repo: effCwd, id: agentName });
+          effCwd = worktreeInfo.path;
+        } catch (err) {
+          if (err instanceof NotAGitRepoError || err?.code === 'NOT_A_GIT_REPO') {
+            warnings.push(`Not a git repository (${effCwd}); falling back to shared cwd`);
+          } else {
+            throw err;
+          }
+        }
+      }
+    }
+
+    // Model resolution
+    let effModel = model || preset.model;
+    let effProvider = provider || preset.provider;
+    const effEffort = reasoningEffort || preset.reasoningEffort;
+
+    if (effModel && !effProvider) {
+      try {
+        const catalog = await client.listModels();
+        const found = catalog.find((m) => m.model === effModel);
+        if (found) {
+          effProvider = found.provider;
+        } else if (!model && preset.model) {
+          // Preset hint not in catalog: drop hint rather than failing
+          effModel = undefined;
+        }
+      } catch {
+        /* let createSession handle or report */
+      }
+    }
+
+    const effPerm = permissionMode || preset.permissionMode || 'workspace-write';
+    const sessionRes = await client.createSession({
+      cwd: effCwd,
+      provider: effProvider,
+      model: effModel,
+      reasoningEffort: effEffort,
+      permissionMode: effPerm,
+      approvalPolicy,
+      addDirs,
+      title: `[${preset.name}] ${agentName}`,
+    });
+    if (sessionRes.warnings?.length) warnings.push(...sessionRes.warnings);
+
+    const effSys = systemPrompt || preset.systemPrompt;
+    const roleLabel = role || preset.name;
+    const firstPrompt = effSys
+      ? `<subagent_instructions role="${roleLabel}">\n${effSys}\n</subagent_instructions>\n\n${prompt}`
+      : prompt;
+
+    const ts = this.now();
+    const rec = {
+      agentId,
+      name: agentName,
+      type: preset.name,
+      backend: kind,
+      sessionId: sessionRes.sessionId,
+      webUrl: sessionRes.webUrl || null,
+      cwd: effCwd,
+      baseCwd: cwd || process.cwd(),
+      ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
+      model: sessionRes.model || (effModel ? { provider: effProvider, model: effModel, reasoningEffort: effEffort } : null),
+      state: 'running',
+      createdAt: ts,
+      updatedAt: ts,
+      turns: [],
+      toolCalls: [],
+      events: [],
+      queuedMessages: [],
+      usage: null,
+      lastText: '',
+      error: null,
+      archived: false,
+    };
+
+    this._agents.set(agentId, rec);
+    await this._saveAgent(rec);
+
+    this._startTurn(rec, client, firstPrompt, prompt, timeoutSeconds * 1000);
+
+    if (mode === 'sync') {
+      const waited = await this.wait({ agents: [agentId], mode: 'all', timeoutSeconds });
+      const res = waited.done[0] || this._summarizeAgent(rec);
+      return { ...res, timedOut: waited.timedOut, ...(warnings.length ? { warnings } : {}) };
+    }
+
+    return {
+      agentId,
+      name: agentName,
+      type: preset.name,
+      backend: kind,
+      state: rec.state,
+      ...(rec.webUrl ? { webUrl: rec.webUrl } : {}),
+      ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
+      ...(rec.model ? { model: rec.model } : {}),
+      ...(warnings.length ? { warnings } : {}),
+    };
+  }
+
+  _startTurn(rec, client, wirePrompt, displayPrompt, timeoutMs) {
+    const startedAt = this.now();
+    rec.state = 'running';
+    rec.error = null;
+    rec.updatedAt = startedAt;
+    const turnRecord = { prompt: displayPrompt, startedAt, endedAt: null, finalText: '', usage: null, reason: null };
+    rec.turns.push(turnRecord);
+    const activeFlag = { cancelRequested: false };
+    this._activeTurns.set(rec.agentId, activeFlag);
+
+    const onEvent = (ev) => {
+      if (!ev || typeof ev !== 'object') return;
+      rec.updatedAt = this.now();
+      rec.events.push({ ...ev, ts: rec.updatedAt });
+      if (rec.events.length > MAX_EVENTS) rec.events.splice(0, rec.events.length - MAX_EVENTS);
+
+      if (ev.type === 'text' && ev.delta) {
+        rec.lastText = (rec.lastText ? rec.lastText : '') + ev.delta;
+      } else if (ev.type === 'tool_call') {
+        const existing = ev.id ? rec.toolCalls.find((t) => t.id === ev.id) : null;
+        if (existing) {
+          existing.status = ev.status;
+          if (ev.output !== undefined) existing.output = ev.output;
+        } else {
+          rec.toolCalls.push({
+            id: ev.id || `tc-${rec.toolCalls.length + 1}`,
+            name: ev.name,
+            input: ev.input,
+            status: ev.status || 'started',
+            ...(ev.output !== undefined ? { output: ev.output } : {}),
+          });
+        }
+      } else if (ev.type === 'usage' && ev.usage) {
+        rec.usage = ev.usage;
+        turnRecord.usage = ev.usage;
+      } else if (ev.type === 'turn_end' && ev.finalText) {
+        rec.lastText = ev.finalText;
+      }
+      this._events.emit('agent:event', { agentId: rec.agentId, event: ev });
+    };
+
+    // Clear lastText for the new turn accumulation while keeping turns history
+    rec.lastText = '';
+
+    Promise.resolve()
+      .then(() => client.sendPrompt(rec.sessionId, wirePrompt, { onEvent, timeoutMs }))
+      .then(async ({ done }) => {
+        const res = await done;
+        this._activeTurns.delete(rec.agentId);
+        turnRecord.endedAt = this.now();
+        turnRecord.reason = res?.reason || 'completed';
+        if (res?.finalText !== undefined && res.finalText !== '') {
+          rec.lastText = res.finalText;
+        }
+        turnRecord.finalText = rec.lastText;
+        if (res?.usage) {
+          rec.usage = res.usage;
+          turnRecord.usage = res.usage;
+        }
+        rec.updatedAt = this.now();
+
+        if (activeFlag.cancelRequested || res?.reason === 'aborted') {
+          rec.state = 'cancelled';
+        } else if (res?.inputRequired) {
+          rec.state = 'input-required';
+          rec.error = 'Waiting for human approval/input in dsh web UI';
+        } else if (res?.error) {
+          rec.state = 'error';
+          rec.error = res.error;
+        } else {
+          rec.state = 'done';
+        }
+        await this._saveAgent(rec);
+
+        // Dispatch queued follow-up if any and turn finished cleanly
+        if ((rec.state === 'done' || rec.state === 'idle') && rec.queuedMessages.length > 0) {
+          const next = rec.queuedMessages.shift();
+          await this._saveAgent(rec);
+          this._startTurn(rec, client, next.message, next.message, next.timeoutMs);
+          return;
+        }
+
+        this._events.emit('agent:done', { agentId: rec.agentId, state: rec.state });
+      })
+      .catch(async (err) => {
+        this._activeTurns.delete(rec.agentId);
+        turnRecord.endedAt = this.now();
+        turnRecord.reason = 'error';
+        rec.updatedAt = this.now();
+        rec.state = activeFlag.cancelRequested ? 'cancelled' : 'error';
+        rec.error = err?.message || String(err);
+        await this._saveAgent(rec);
+        this._events.emit('agent:done', { agentId: rec.agentId, state: rec.state });
+      });
+  }
+
+  async batchInvoke({ tasks, mode = 'async', maxParallel = 6, waitMode = 'all', timeoutSeconds = 600 } = {}) {
+    await this.init();
+    if (!Array.isArray(tasks) || tasks.length === 0) throw new Error('tasks must be a non-empty array');
+
+    const settled = await runPool(tasks, maxParallel, (t) => this.invoke({ ...t, mode: 'async', timeoutSeconds }));
+    const agents = settled.map((r, i) =>
+      r.ok ? r.value : { error: r.error, taskIndex: i, name: tasks[i]?.name },
+    );
+
+    if (mode === 'sync') {
+      const ids = agents.filter((a) => a.agentId).map((a) => a.agentId);
+      const waited = ids.length ? await this.wait({ agents: ids, mode: waitMode, timeoutSeconds }) : { done: [], pending: [], timedOut: false };
+      return { agents, ...waited };
+    }
+    return { agents };
+  }
+
+  async sendMessage({ agent, message, interrupt = false, wait = false, timeoutSeconds = 600 } = {}) {
+    await this.init();
+    if (!message || typeof message !== 'string') throw new Error('message is required');
+    const rec = this._resolveAgent(agent);
+    const client = this.backends[rec.backend];
+    if (!client) throw new Error(`Backend "${rec.backend}" is not configured`);
+
+    if (rec.state === 'running') {
+      if (interrupt) {
+        if (rec.backend === 'headless') {
+          // Headless steer aborts current child and starts a new turn
+          const flag = this._activeTurns.get(rec.agentId);
+          if (flag) flag.cancelRequested = true;
+          await client.abort(rec.sessionId);
+          this._startTurn(rec, client, message, message, timeoutSeconds * 1000);
+        } else {
+          await client.steer(rec.sessionId, message);
+          rec.turns.push({ prompt: `[steer] ${message}`, startedAt: this.now(), endedAt: null, finalText: '', usage: null, reason: 'steered' });
+          await this._saveAgent(rec);
+        }
+      } else {
+        rec.queuedMessages.push({ message, timeoutMs: timeoutSeconds * 1000 });
+        await this._saveAgent(rec);
+      }
+    } else {
+      this._startTurn(rec, client, message, message, timeoutSeconds * 1000);
+    }
+
+    if (wait) {
+      const waited = await this.wait({ agents: [rec.agentId], mode: 'all', timeoutSeconds });
+      return { ok: true, ...(waited.done[0] || this._summarizeAgent(rec)), timedOut: waited.timedOut };
+    }
+    return {
+      ok: true,
+      agentId: rec.agentId,
+      name: rec.name,
+      state: rec.state,
+      queued: rec.queuedMessages.length,
+    };
+  }
+
+  _summarizeAgent(rec) {
+    return {
+      agentId: rec.agentId,
+      name: rec.name,
+      type: rec.type,
+      backend: rec.backend,
+      state: rec.state,
+      ...(rec.webUrl ? { webUrl: rec.webUrl } : {}),
+      ...(rec.worktree ? { worktree: rec.worktree } : {}),
+      ...(rec.model ? { model: rec.model } : {}),
+      finalText: rec.lastText,
+      ...(rec.usage ? { usage: rec.usage } : {}),
+      toolCallCount: rec.toolCalls.length,
+      turnCount: rec.turns.length,
+      ...(rec.error ? { error: rec.error } : {}),
+    };
+  }
+
+  async wait({ agents, mode = 'all', timeoutSeconds = 600, onProgress } = {}) {
+    await this.init();
+    const targets = agents?.length
+      ? agents.map((id) => this._resolveAgent(id).agentId)
+      : [...this._agents.values()].filter((a) => !a.archived && a.state === 'running').map((a) => a.agentId);
+
+    const unique = [...new Set(targets)];
+    const isFinished = (id) => {
+      const r = this._agents.get(id);
+      return !r || TERMINAL_OR_READY.has(r.state);
+    };
+
+    const checkCondition = () => {
+      const doneIds = unique.filter(isFinished);
+      const pendingIds = unique.filter((id) => !isFinished(id));
+      const satisfied =
+        unique.length === 0 ||
+        (mode === 'any' ? doneIds.length > 0 : pendingIds.length === 0);
+      return { satisfied, doneIds, pendingIds };
+    };
+
+    const initial = checkCondition();
+    if (initial.satisfied) {
+      return {
+        done: initial.doneIds.map((id) => this._summarizeAgent(this._agents.get(id))),
+        pending: initial.pendingIds,
+        timedOut: false,
+      };
+    }
+
+    return new Promise((resolve) => {
+      let timer = null;
+      let doneCount = initial.doneIds.length;
+
+      const finish = (timedOut) => {
+        if (timer) clearTimeout(timer);
+        this._events.off('agent:done', onDone);
+        this._events.off('agent:event', onEv);
+        const snap = checkCondition();
+        resolve({
+          done: snap.doneIds.map((id) => this._summarizeAgent(this._agents.get(id))),
+          pending: snap.pendingIds,
+          timedOut,
+        });
+      };
+
+      const onDone = ({ agentId }) => {
+        if (!unique.includes(agentId)) return;
+        const snap = checkCondition();
+        if (snap.doneIds.length !== doneCount) {
+          doneCount = snap.doneIds.length;
+          onProgress?.({ progress: doneCount, total: unique.length, message: `${doneCount}/${unique.length} subagents finished` });
+        }
+        if (snap.satisfied) finish(false);
+      };
+
+      const onEv = ({ agentId, event }) => {
+        if (!unique.includes(agentId)) return;
+        if (event.type === 'tool_call' && event.status === 'started') {
+          onProgress?.({ progress: doneCount, total: unique.length, message: `${agentId}: tool ${event.name}` });
+        }
+      };
+
+      this._events.on('agent:done', onDone);
+      this._events.on('agent:event', onEv);
+      timer = setTimeout(() => finish(true), Math.max(100, (timeoutSeconds ?? 600) * 1000));
+    });
+  }
+
+  async inspect(agent, { events = 30, messages = false } = {}) {
+    await this.init();
+    const rec = this._resolveAgent(agent);
+    let backendState = null;
+    let backendMessages = null;
+    const client = this.backends[rec.backend];
+    if (client) {
+      try { backendState = await client.getState(rec.sessionId); } catch { /* ignore */ }
+      if (messages) {
+        try { backendMessages = await client.getMessages(rec.sessionId, { limit: 50 }); } catch { /* ignore */ }
+      }
+    }
+    return {
+      ...this._summarizeAgent(rec),
+      cwd: rec.cwd,
+      createdAt: rec.createdAt,
+      updatedAt: rec.updatedAt,
+      queuedMessages: rec.queuedMessages.length,
+      toolCalls: rec.toolCalls,
+      recentEvents: events > 0 ? rec.events.slice(-events) : [],
+      turns: rec.turns,
+      ...(backendState ? { backendState } : {}),
+      ...(backendMessages ? { messages: backendMessages } : {}),
+    };
+  }
+
+  async manage({ action, agent, state, provider, model, reasoningEffort, cleanup = false, archive = true, limit = 50, events = 30, messages = false } = {}) {
+    await this.init();
+    switch (action) {
+      case 'list':
+      case 'status': {
+        let items = [...this._agents.values()].filter((a) => !a.archived);
+        if (state) items = items.filter((a) => a.state === state);
+        items.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+        return { agents: items.slice(0, limit).map((a) => this._summarizeAgent(a)), total: items.length };
+      }
+      case 'inspect':
+        return this.inspect(agent, { events, messages });
+      case 'set_model': {
+        const rec = this._resolveAgent(agent);
+        const client = this.backends[rec.backend];
+        if (!client) throw new Error(`Backend "${rec.backend}" not configured`);
+        let effProv = provider || rec.model?.provider;
+        const effMod = model || rec.model?.model;
+        if (!effMod) throw new Error('model is required (no previous model on agent)');
+        if (!effProv) {
+          const catalog = await client.listModels();
+          effProv = catalog.find((m) => m.model === effMod)?.provider;
+        }
+        const selected = await client.setModel(rec.sessionId, { provider: effProv, model: effMod, reasoningEffort });
+        rec.model = selected || { provider: effProv, model: effMod, ...(reasoningEffort ? { reasoningEffort } : {}) };
+        rec.updatedAt = this.now();
+        await this._saveAgent(rec);
+        return {
+          ok: true,
+          agentId: rec.agentId,
+          model: rec.model,
+          ...(rec.backend === 'web' ? { warning: 'session/selectModel also updates the dsh web default model' } : {}),
+        };
+      }
+      case 'cancel': {
+        const rec = this._resolveAgent(agent);
+        const flag = this._activeTurns.get(rec.agentId);
+        if (flag) flag.cancelRequested = true;
+        const client = this.backends[rec.backend];
+        if (client) await client.abort(rec.sessionId);
+        rec.state = 'cancelled';
+        rec.queuedMessages = [];
+        rec.updatedAt = this.now();
+        await this._saveAgent(rec);
+        this._events.emit('agent:done', { agentId: rec.agentId, state: 'cancelled' });
+        return { ok: true, agentId: rec.agentId, state: rec.state };
+      }
+      case 'kill': {
+        const rec = this._resolveAgent(agent);
+        const flag = this._activeTurns.get(rec.agentId);
+        if (flag) flag.cancelRequested = true;
+        const client = this.backends[rec.backend];
+        if (client) {
+          try { await client.abort(rec.sessionId); } catch { /* ignore */ }
+          try { await client.close(rec.sessionId, { archive }); } catch { /* ignore */ }
+        }
+        if (cleanup && rec.worktree && this.worktrees) {
+          await this.worktrees.cleanup(rec.worktree.path, { force: true });
+          delete rec.worktree;
+        }
+        rec.state = 'cancelled';
+        rec.archived = true;
+        rec.updatedAt = this.now();
+        await this._saveAgent(rec);
+        this._events.emit('agent:done', { agentId: rec.agentId, state: 'cancelled' });
+        return { ok: true, agentId: rec.agentId, killed: true };
+      }
+      case 'kill_all': {
+        const active = [...this._agents.values()].filter((a) => !a.archived && a.state === 'running');
+        const killed = [];
+        for (const a of active) {
+          killed.push(await this.manage({ action: 'kill', agent: a.agentId, cleanup, archive }));
+        }
+        return { ok: true, killedCount: killed.length, killed };
+      }
+      case 'archive': {
+        const rec = this._resolveAgent(agent);
+        const client = this.backends[rec.backend];
+        if (client) {
+          try { await client.close(rec.sessionId, { archive: true }); } catch { /* ignore */ }
+        }
+        rec.archived = true;
+        rec.updatedAt = this.now();
+        await this._saveAgent(rec);
+        return { ok: true, agentId: rec.agentId, archived: true };
+      }
+      case 'cleanup': {
+        const rec = this._resolveAgent(agent);
+        if (rec.worktree && this.worktrees) {
+          await this.worktrees.cleanup(rec.worktree.path, { force: true });
+          delete rec.worktree;
+          rec.updatedAt = this.now();
+          await this._saveAgent(rec);
+        }
+        return { ok: true, agentId: rec.agentId, cleaned: true };
+      }
+      default:
+        throw new Error(`Unknown manage action "${action}"`);
+    }
+  }
+
+  async worktree({ action, agent, strategy, into, message, force = false, stat = false, maxBytes = 200000 } = {}) {
+    await this.init();
+    if (!this.worktrees) throw new Error('WorktreeManager is not configured');
+    const rec = this._resolveAgent(agent);
+    if (!rec.worktree?.path) throw new Error(`Subagent "${rec.name}" (${rec.agentId}) does not have an isolated git worktree`);
+    const wtPath = rec.worktree.path;
+    switch (action) {
+      case 'status': return this.worktrees.status(wtPath);
+      case 'diff': return this.worktrees.diff(wtPath, { stat, maxBytes });
+      case 'merge_check': return this.worktrees.mergeCheck(wtPath, { into });
+      case 'land': return this.worktrees.land(wtPath, { strategy, into, message });
+      case 'cleanup': {
+        await this.worktrees.cleanup(wtPath, { force });
+        delete rec.worktree;
+        rec.updatedAt = this.now();
+        await this._saveAgent(rec);
+        return { ok: true, cleaned: wtPath };
+      }
+      default:
+        throw new Error(`Unknown worktree action "${action}"`);
+    }
+  }
+}
+
+export default SubagentManager;

@@ -1,0 +1,24 @@
+{
+  "mcpServers": {
+    "dsh-subagent": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/src/mcp-server.mjs"
+      ],
+      "tools": {
+        "dsh_status": { "eager": true },
+        "dsh_connect": { "eager": true },
+        "list_models": { "eager": true },
+        "define_type": { "eager": true },
+        "list_types": { "eager": true },
+        "invoke": { "eager": true },
+        "batch_invoke": { "eager": true },
+        "send_message": { "eager": true },
+        "wait_subagents": { "eager": true },
+        "inspect_subagent": { "eager": true },
+        "manage_subagents": { "eager": true },
+        "worktree": { "eager": true }
+      }
+    }
+  }
+}

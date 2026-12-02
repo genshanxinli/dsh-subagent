@@ -1,0 +1,60 @@
+---
+name: dsh-subagent
+description: Run DeepSeek Harness (dsh) subagents from Antigravity via the dsh-subagent MCP server - connect to a running `dsh web`, choose models/providers/reasoningEffort, define subagent types, invoke single or parallel agents, steer them, wait without polling, and review/land git-worktree changes. Use when the user wants dsh/DeepSeek subagents, a specific dsh model, live Web UI visibility, or parallel isolated coding agents.
+---
+
+# dsh-subagent runbook
+
+Tools (server `dsh-subagent`): `dsh_status`, `dsh_connect`, `list_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
+Every `agent` argument accepts an agentId or a unique name.
+
+## 1. Connect
+1. `dsh_status` → `{web:{ok,url}, headless:{ok,bin,version}, activeAgents}`.
+2. `web.ok` true: done; agents appear live in `dsh web` and results carry a `webUrl`.
+3. `dsh web` running but unauthenticated: ask the user for the launch URL printed by `dsh web` (contains a token), then `dsh_connect {launchUrl:"<url>"}`. Alternatively the user sets env `DSH_WEB_LAUNCH_URL` or `DSH_WEB_COOKIE` (also `DSH_WEB_URL`, default `http://127.0.0.1:3080`) before starting the plugin. Never bypass auth or read credential files.
+4. No web available: backend `auto` falls back to `dsh headless` (needs `dsh` on PATH or `DSH_BIN`). No live Web UI there. Force with `backend:"web"|"headless"` on `invoke` or env `DSH_BACKEND`.
+
+## 2. Models
+- `list_models {backend?}` → providers, models, `reasoningEfforts`, default.
+- Pass `provider`, `model`, `reasoningEffort` (`low|medium|high|max`) to `invoke`/`batch_invoke`/`define_type`.
+- Mid-session: `manage_subagents {action:"set_model", agent, provider?, model?, reasoningEffort?}`. Headless applies it next turn. Side effect: on the web backend, selecting a model may also change the user's `dsh web` default selection; mention it if relevant.
+
+## 3. Types
+- `list_types` shows built-ins: `general`, `explorer` (read-only research), `coder` (worktree), `reviewer` (read-only diff review), `debugger`, `tester`, `planner`, `fast` (cheap model) plus custom ones.
+- `define_type {name, description, systemPrompt, provider?, model?, reasoningEffort?, permissionMode?, isolation?:"none"|"worktree", readOnly?}`; persisted across sessions.
+
+## 4. Dispatch
+- Single: `invoke {prompt, type?, name?, mode?:"async"|"sync", cwd?, isolation?, provider?, model?, reasoningEffort?, backend?, timeoutSeconds?, addDirs?[]}`. Async returns `{agentId, webUrl, state}`; sync adds `finalText`, `usage`.
+- Parallel: `batch_invoke {tasks:[{prompt, type?, name?, model?, ...}], mode?, maxParallel?}` → `{agents:[...]}`.
+- Prompts must be self-contained (goal, paths, constraints, output format). Give names for easy reference.
+- Always tell the user the `webUrl`.
+
+## 5. Steer and continue
+`send_message {agent, message, interrupt?}`:
+- idle/done agent → starts a new turn (multi-turn continuation, context kept);
+- running + `interrupt:true` → steer immediately (headless: abort+resume);
+- running + `interrupt:false` → queued for after the current turn.
+
+## 6. Wait and observe
+- `wait_subagents {agents?, mode?:"any"|"all", timeoutSeconds?=600}` → `{done:[results], pending:[ids], timedOut}`. Event-driven, no polling. On `timedOut`, call it again or steer.
+- `inspect_subagent {agent, events?:n, messages?:bool}` for a one-off look (state, last text, tool calls, tokens, model, `webUrl`). Never loop it.
+- `manage_subagents` actions: `list`, `status`, `inspect`, `cancel`, `kill`, `set_model`, `archive`, `cleanup`.
+
+## 7. Safe parallel coding (git worktrees)
+1. `invoke`/`batch_invoke` with `isolation:"worktree"` (or type `coder`); each agent gets branch `dsh/<id>` in its own worktree.
+2. `wait_subagents`.
+3. `worktree {action:"status", agent}` then `{action:"diff", agent}`; review (optionally via a `reviewer` agent) and summarize for the user.
+4. `{action:"merge_check", agent}` → `{clean, conflicts}`. If conflicts, `send_message` the agent to rebase/resolve.
+5. After user-appropriate approval: `{action:"land", agent, strategy:"merge"|"squash"|"cherry-pick"|"patch", message?}` (dirty changes auto-committed first).
+6. `{action:"cleanup", agent}` removes worktree and branch.
+
+## 8. Troubleshooting
+| Symptom | Fix |
+|---|---|
+| `dsh_status` web not ok / 401 / 403 | `dsh web` unauthenticated: ask user for launch URL → `dsh_connect`. Else headless fallback is used. |
+| Both backends not ok | Check `dsh` on PATH / `DSH_BIN`; ask user to start `dsh web`. |
+| Agent state `input-required` / stuck awaiting approval | Ask user to approve in Web UI, or `send_message`/`cancel`; set `permissionMode` in the type. |
+| Worktree create fails: not a git repo | Falls back to shared cwd; run writers serially or `git init` with user consent. |
+| Agent `error` after restart | Running agents with a dead backend become `error`; re-`invoke` or `send_message` to resume. |
+| Unexpected model in the Web UI | `set_model`/`selectModel` may alter the web default; re-select there. |
+| Debug a tool | `node <plugin>/src/mcp-server.mjs --cli <tool> '<json>'`. |

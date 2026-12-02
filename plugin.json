@@ -1,0 +1,12 @@
+{
+  "name": "dsh-subagent",
+  "displayName": "DSH Subagent",
+  "version": "0.1.0",
+  "description": "Run DeepSeek Harness (dsh) as a subagent backend: shared web UI visibility, headless fallback, explicit model selection, parallel batches, and git worktree isolation with diff/land helpers.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Spawn three dsh subagents in parallel to review these modules, then wait for all results",
+    "Run a coder subagent in an isolated git worktree, then show me its diff and land it if clean",
+    "List available dsh models and delegate this research task to a cheap fast subagent"
+  ]
+}
