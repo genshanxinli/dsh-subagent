@@ -1,10 +1,17 @@
 #!/usr/bin/env node
 // Zero-dependency MCP stdio JSON-RPC 2.0 server for dsh-subagent.
-import { pathToFileURL } from 'node:url';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import DshWebClient from './dsh-web-client.mjs';
 import DshHeadlessClient from './dsh-headless-client.mjs';
 import { WorktreeManager } from './worktree-manager.mjs';
 import { SubagentManager } from './subagent-manager.mjs';
+
+const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+export const MODELS_APP_URI = 'ui://dsh-subagent/models.html';
+export const MCP_APP_MIME = 'text/html;profile=mcp-app';
 
 export const TOOLS = [
   {
@@ -29,13 +36,60 @@ export const TOOLS = [
   },
   {
     name: 'list_models',
-    description: 'List available providers, models, and reasoningEfforts from dsh web or headless.',
+    description: 'List available providers, models, and reasoningEfforts from dsh web or headless (filtered to enabled allowlist by default; pass includeDisabled:true for full catalog).',
     inputSchema: {
       type: 'object',
       properties: {
         backend: { type: 'string', enum: ['web', 'headless'], description: 'Optional backend override' },
+        includeDisabled: { type: 'boolean', description: 'Include models currently disabled by plugin config (default false)' },
       },
       additionalProperties: false,
+    },
+  },
+  {
+    name: 'configure_models',
+    description: 'Open the interactive DSH Models configuration UI (checklist of enabled models and default model), or update enabledModels / defaultModel / allowAllModels / reset directly.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        enabledModels: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Model keys in "provider/model" form to enable',
+        },
+        defaultModel: { type: 'string', description: 'Default model key in "provider/model" form' },
+        allowAllModels: { type: 'boolean', description: 'If true, allow all dsh models instead of only enabledModels' },
+        reset: { type: 'boolean', description: 'Reset to plugin defaults (opendesign/deepseek-v4.1-flash and opendesign/deepseek-v4.1-flash-eco)' },
+        backend: { type: 'string', enum: ['web', 'headless'], description: 'Optional backend override when loading catalog' },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { resourceUri: MODELS_APP_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'DSH Models' },
+          { type: 'global', title: 'DSH Models' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'app_save_model_config',
+    description: 'Save dsh-subagent model allowlist and default model from the MCP App UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        enabledModels: { type: 'array', items: { type: 'string' } },
+        defaultModel: { type: 'string' },
+        allowAllModels: { type: 'boolean' },
+        reset: { type: 'boolean' },
+        backend: { type: 'string', enum: ['web', 'headless'] },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
     },
   },
   {
@@ -215,10 +269,12 @@ export const TOOLS = [
 ];
 
 export function createDefaultManager() {
+  const home = process.env.DSH_SUBAGENT_HOME || path.join(os.homedir(), '.dsh-subagent');
   return new SubagentManager({
+    home,
     backends: {
       web: new DshWebClient(),
-      headless: new DshHeadlessClient(),
+      headless: new DshHeadlessClient({ home }),
     },
     worktrees: new WorktreeManager(),
   });
@@ -237,6 +293,39 @@ export function createMcpServer({ manager = createDefaultManager(), notify } = {
       case 'dsh_status': return manager.status();
       case 'dsh_connect': return manager.connectWeb(args);
       case 'list_models': return manager.listModels(args);
+      case 'configure_models': {
+        if (
+          args.reset !== undefined ||
+          args.enabledModels !== undefined ||
+          args.defaultModel !== undefined ||
+          args.allowAllModels !== undefined
+        ) {
+          await manager.setModelConfig(args);
+        }
+        const payload = await manager.getModelsUiPayload({ backend: args.backend });
+        const summary = {
+          ok: true,
+          config: payload.config,
+          backend: payload.backend,
+          totalCatalogCount: payload.totalCatalogCount,
+          enabledCount: payload.enabledCount,
+          ...(payload.catalogError ? { catalogError: payload.catalogError } : {}),
+        };
+        return {
+          __mcpResult: true,
+          content: [{ type: 'text', text: JSON.stringify(summary) }],
+          structuredContent: payload,
+        };
+      }
+      case 'app_save_model_config': {
+        await manager.setModelConfig(args);
+        const payload = await manager.getModelsUiPayload({ backend: args.backend });
+        return {
+          __mcpResult: true,
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, config: payload.config }) }],
+          structuredContent: payload,
+        };
+      }
       case 'define_type': return manager.defineType(args);
       case 'list_types': return manager.listTypes();
       case 'invoke': return manager.invoke(args);
@@ -266,7 +355,7 @@ export function createMcpServer({ manager = createDefaultManager(), notify } = {
           id,
           result: {
             protocolVersion: params?.protocolVersion || '2024-11-05',
-            capabilities: { tools: {} },
+            capabilities: { tools: {}, resources: {} },
             serverInfo: { name: 'dsh-subagent', version: '0.1.0' },
           },
         };
@@ -277,12 +366,61 @@ export function createMcpServer({ manager = createDefaultManager(), notify } = {
       if (method === 'tools/list') {
         return { jsonrpc: '2.0', id, result: { tools: TOOLS } };
       }
+      if (method === 'resources/list') {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            resources: [
+              {
+                uri: MODELS_APP_URI,
+                name: 'DSH Subagent Model Settings',
+                description: 'Interactive model allowlist and default model configuration UI for dsh-subagent.',
+                mimeType: MCP_APP_MIME,
+                _meta: { ui: { prefersBorder: false } },
+              },
+            ],
+          },
+        };
+      }
+      if (method === 'resources/read') {
+        const uri = params?.uri;
+        if (uri !== MODELS_APP_URI) {
+          return { jsonrpc: '2.0', id, error: { code: -32002, message: `Resource not found: ${uri}` } };
+        }
+        const htmlPath = process.env.DSH_MODELS_APP_HTML || path.join(PLUGIN_ROOT, 'ui', 'models-app.html');
+        const html = await fs.readFile(htmlPath, 'utf8');
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            contents: [
+              {
+                uri: MODELS_APP_URI,
+                mimeType: MCP_APP_MIME,
+                text: html,
+                _meta: { ui: { prefersBorder: false } },
+              },
+            ],
+          },
+        };
+      }
       if (method === 'tools/call') {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
         const meta = params?._meta || {};
         try {
           const data = await callTool(toolName, toolArgs, meta);
+          if (data && data.__mcpResult) {
+            return {
+              jsonrpc: '2.0',
+              id,
+              result: {
+                content: data.content,
+                structuredContent: data.structuredContent,
+              },
+            };
+          }
           return {
             jsonrpc: '2.0',
             id,
@@ -382,7 +520,8 @@ async function runCli(args) {
   const parsed = rawJson ? JSON.parse(rawJson) : {};
   const server = createMcpServer();
   const out = await server.callTool(tool, parsed);
-  process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+  const printable = out && out.__mcpResult ? (out.structuredContent ?? out) : out;
+  process.stdout.write(`${JSON.stringify(printable, null, 2)}\n`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

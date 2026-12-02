@@ -1,5 +1,12 @@
 // Built-in subagent role presets for dsh-subagent.
 
+export const DEFAULT_ENABLED_MODELS = [
+  'opendesign/deepseek-v4.1-flash',
+  'opendesign/deepseek-v4.1-flash-eco',
+];
+
+export const DEFAULT_MODEL = 'opendesign/deepseek-v4.1-flash';
+
 export const BUILTIN_PRESETS = [
   {
     name: 'general',
@@ -76,6 +83,7 @@ export const BUILTIN_PRESETS = [
     description: 'Lightweight, low-latency subagent preferring a fast/cheap model for quick tasks.',
     systemPrompt:
       'You are a fast, concise assistant. Complete the requested lookup, transformation, or check with minimal overhead and return a brief, accurate answer.',
+    provider: 'opendesign',
     model: 'deepseek-v4.1-flash-eco',
     reasoningEffort: 'low',
     permissionMode: 'workspace-write',

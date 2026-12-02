@@ -22,12 +22,19 @@
 2. 若 `dsh web` 未认证：把 `dsh web` 启动时打印的 launch URL 提供给 agent，调用 `dsh_connect`；或设置环境变量 `DSH_WEB_LAUNCH_URL` / `DSH_WEB_COOKIE`。插件不会绕过认证。
 3. web 不可用时 `DSH_BACKEND=auto` 自动使用 `dsh headless`（无 Web UI）。
 
-## 12 个 MCP 工具
+## 模型白名单与可视化配置页面（DSH Models）
+- 默认**仅启用** `opendesign/deepseek-v4.1-flash`（默认模型）和 `opendesign/deepseek-v4.1-flash-eco`，避免意外调用高价模型。
+- 可通过以下任一方式随时勾选启用更多模型或修改默认模型（配置持久化至 `~/.dsh-subagent/config.json`）：
+  1. 在 Antigravity 左侧边栏或辅助栏 `+` 菜单打开 **DSH Models** 交互式勾选界面（或在对话中调用 `configure_models`）；
+  2. 直接让 agent 调用 `configure_models`（如 `enabledModels`、`defaultModel`、`allowAllModels`、`reset: true`）。
+
+## MCP 工具列表
 | 工具 | 作用 |
 |---|---|
 | `dsh_status` | 检查 web/headless 可用性与活跃 agent 数 |
 | `dsh_connect` | 用 launch URL / cookie 连接 `dsh web` |
-| `list_models` | 列出 provider、model、reasoningEfforts |
+| `list_models` | 列出已启用模型（传 `includeDisabled: true` 可查看全量目录） |
+| `configure_models` | 打开交互式 **DSH Models** 配置页，或直接修改启用模型与默认模型 |
 | `define_type` | 定义自定义 subagent 类型 |
 | `list_types` | 列出内置 (`general` `explorer` `coder` `reviewer` `debugger` `tester` `planner` `fast`) 与自定义类型 |
 | `invoke` | 启动单个 subagent（async / sync） |
@@ -35,10 +42,10 @@
 | `send_message` | 续聊 / 引导（`interrupt: true/false`） |
 | `wait_subagents` | 事件驱动等待（`any` / `all`） |
 | `inspect_subagent` | 一次性查看进度、工具调用、token |
-| `manage_subagents` | `list` `status` `inspect` `cancel` `kill` `set_model` `archive` `cleanup` |
+| `manage_subagents` | `list` `status` `inspect` `cancel` `kill` `kill_all` `set_model` `archive` `cleanup` |
 | `worktree` | `diff` `status` `merge_check` `land` `cleanup` |
 
-典型流程：`dsh_status` → `invoke`/`batch_invoke(workspace: worktree)` → 把 `webUrl` 发给用户 → `wait_subagents` → `worktree diff` → `merge_check` → `land` → `cleanup`。详见 [SKILL.md](skills/dsh-subagent/SKILL.md)。
+典型流程：`dsh_status` → `invoke`/`batch_invoke(tasks[].workspace: "worktree")` → 把 `webUrl` 发给用户 → `wait_subagents` → `worktree diff` → `merge_check` → `land` → `cleanup`。详见 [SKILL.md](skills/dsh-subagent/SKILL.md)。
 
 ## 环境变量 Environment
 | 变量 | 默认 | 说明 |
@@ -48,7 +55,8 @@
 | `DSH_WEB_TOKEN` | – | 启动 token |
 | `DSH_WEB_COOKIE` | – | 已认证 cookie |
 | `DSH_BIN` | `dsh` | dsh 可执行文件 |
-| `DSH_SUBAGENT_HOME` | `~/.dsh-subagent` | 状态、类型、worktree 目录 |
+| `DSH_SUBAGENT_HOME` | `~/.dsh-subagent` | 状态、类型、`config.json`、worktree 目录 |
+| `DSH_ENABLED_MODELS` | `opendesign/deepseek-v4.1-flash,opendesign/deepseek-v4.1-flash-eco` | 无 `config.json` 时的初始启用模型（`*` 表示全部） |
 | `DSH_BACKEND` | `auto` | `auto` / `web` / `headless` |
 
 ## CLI 调试模式
@@ -58,7 +66,8 @@ node src/mcp-server.mjs --cli list_types
 node src/mcp-server.mjs --cli invoke '{"prompt":"hello","mode":"sync"}'
 ```
 
-## 测试 Tests
+## 测试与 UI 构建
 ```bash
-npm test      # node --test test/ ；真实 dsh 的 e2e 需设置 DSH_E2E=1
+npm run build:ui  # 重新打包 ui/models-app.html
+npm test          # node --test test/ ；真实 dsh 的 e2e 需设置 DSH_E2E=1
 ```

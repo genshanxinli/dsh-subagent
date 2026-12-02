@@ -5,11 +5,68 @@ import { EventEmitter } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { BUILTIN_PRESET_MAP, BUILTIN_PRESETS } from './presets.mjs';
+import {
+  BUILTIN_PRESET_MAP,
+  BUILTIN_PRESETS,
+  DEFAULT_ENABLED_MODELS,
+  DEFAULT_MODEL,
+} from './presets.mjs';
 import { NotAGitRepoError } from './worktree-manager.mjs';
 
 const TERMINAL_OR_READY = new Set(['done', 'idle', 'error', 'cancelled', 'input-required']);
 const MAX_EVENTS = 200;
+
+export function formatModelKey(provider, model) {
+  if (!model) return '';
+  return provider ? `${provider}/${model}` : model;
+}
+
+export function parseModelKey(key) {
+  if (!key || typeof key !== 'string') return { provider: undefined, model: undefined };
+  const idx = key.indexOf('/');
+  if (idx <= 0) return { provider: undefined, model: key.trim() || undefined };
+  const provider = key.slice(0, idx).trim();
+  const model = key.slice(idx + 1).trim();
+  return { provider: provider || undefined, model: model || undefined };
+}
+
+function defaultModelConfigFromEnv() {
+  const raw = process.env.DSH_ENABLED_MODELS;
+  if (raw !== undefined) {
+    const trimmed = raw.trim();
+    if (trimmed === '*') {
+      return { enabledModels: [...DEFAULT_ENABLED_MODELS], defaultModel: DEFAULT_MODEL, allowAllModels: true };
+    }
+    const list = [...new Set(trimmed.split(',').map((s) => s.trim()).filter(Boolean))];
+    if (list.length > 0) {
+      return { enabledModels: list, defaultModel: list[0], allowAllModels: false };
+    }
+  }
+  return { enabledModels: [...DEFAULT_ENABLED_MODELS], defaultModel: DEFAULT_MODEL, allowAllModels: false };
+}
+
+function normalizeModelConfig(raw = {}) {
+  const allowAllModels = Boolean(raw.allowAllModels);
+  const rawList = Array.isArray(raw.enabledModels) ? raw.enabledModels : DEFAULT_ENABLED_MODELS;
+  const enabledModels = [...new Set(rawList.map((s) => (typeof s === 'string' ? s.trim() : '')).filter(Boolean))];
+  if (!allowAllModels && enabledModels.length === 0) {
+    throw new Error('At least one model must be enabled when allowAllModels is false');
+  }
+  let defaultModel = typeof raw.defaultModel === 'string' ? raw.defaultModel.trim() : '';
+  if (!allowAllModels) {
+    if (!defaultModel || !enabledModels.includes(defaultModel)) {
+      defaultModel = enabledModels[0];
+    }
+  } else if (!defaultModel) {
+    defaultModel = enabledModels[0] || DEFAULT_MODEL;
+  }
+  return {
+    enabledModels,
+    defaultModel,
+    allowAllModels,
+    ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
+  };
+}
 
 async function writeJsonAtomic(filePath, data) {
   await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
@@ -43,12 +100,15 @@ export class SubagentManager {
     backends = {},
     worktrees,
     defaultBackend = process.env.DSH_BACKEND || 'auto',
+    modelConfig,
     now = () => Date.now(),
   } = {}) {
     this.home = home;
     this.backends = backends;
     this.worktrees = worktrees;
     this.defaultBackend = defaultBackend;
+    this._initialModelConfig = modelConfig ? normalizeModelConfig(modelConfig) : null;
+    this._config = null;
     this.now = now;
     this._types = new Map();
     this._agents = new Map();
@@ -66,6 +126,17 @@ export class SubagentManager {
   }
 
   async _loadFromDisk() {
+    if (this._initialModelConfig) {
+      this._config = normalizeModelConfig(this._initialModelConfig);
+    } else {
+      try {
+        const rawCfg = await fs.readFile(path.join(this.home, 'config.json'), 'utf8');
+        this._config = normalizeModelConfig(JSON.parse(rawCfg));
+      } catch {
+        this._config = defaultModelConfigFromEnv();
+      }
+    }
+
     try {
       const raw = await fs.readFile(path.join(this.home, 'types.json'), 'utf8');
       const list = JSON.parse(raw);
@@ -110,6 +181,42 @@ export class SubagentManager {
 
   async _saveAgent(rec) {
     await writeJsonAtomic(path.join(this.home, 'agents', `${rec.agentId}.json`), rec);
+  }
+
+  async _saveConfig() {
+    await writeJsonAtomic(path.join(this.home, 'config.json'), this._config);
+  }
+
+  async getModelConfig() {
+    await this.init();
+    return {
+      enabledModels: [...this._config.enabledModels],
+      defaultModel: this._config.defaultModel,
+      allowAllModels: Boolean(this._config.allowAllModels),
+      ...(this._config.updatedAt ? { updatedAt: this._config.updatedAt } : {}),
+    };
+  }
+
+  async setModelConfig({ enabledModels, defaultModel, allowAllModels, reset } = {}) {
+    await this.init();
+    if (reset) {
+      this._config = normalizeModelConfig({
+        enabledModels: [...DEFAULT_ENABLED_MODELS],
+        defaultModel: DEFAULT_MODEL,
+        allowAllModels: false,
+        updatedAt: this.now(),
+      });
+    } else {
+      const next = {
+        enabledModels: enabledModels !== undefined ? enabledModels : this._config.enabledModels,
+        defaultModel: defaultModel !== undefined ? defaultModel : this._config.defaultModel,
+        allowAllModels: allowAllModels !== undefined ? allowAllModels : this._config.allowAllModels,
+        updatedAt: this.now(),
+      };
+      this._config = normalizeModelConfig(next);
+    }
+    await this._saveConfig();
+    return { ok: true, config: await this.getModelConfig() };
   }
 
   // ---------- types ----------
@@ -183,23 +290,92 @@ export class SubagentManager {
     };
   }
 
-  async listModels({ backend } = {}) {
+  async listModels({ backend, includeDisabled = false } = {}) {
+    await this.init();
+    let resolvedBackend = null;
+    let rawModels = null;
     if (backend === 'web') {
       if (!this.backends.web) throw new Error('Web backend is not configured');
-      return { backend: 'web', models: await this.backends.web.listModels() };
-    }
-    if (backend === 'headless') {
+      resolvedBackend = 'web';
+      rawModels = await this.backends.web.listModels();
+    } else if (backend === 'headless') {
       if (!this.backends.headless) throw new Error('Headless backend is not configured');
-      return { backend: 'headless', models: await this.backends.headless.listModels() };
+      resolvedBackend = 'headless';
+      rawModels = await this.backends.headless.listModels();
+    } else {
+      if (this.backends.web) {
+        const av = await this.backends.web.available();
+        if (av.ok) {
+          resolvedBackend = 'web';
+          rawModels = await this.backends.web.listModels();
+        }
+      }
+      if (!rawModels && this.backends.headless) {
+        resolvedBackend = 'headless';
+        rawModels = await this.backends.headless.listModels();
+      }
     }
-    if (this.backends.web) {
-      const av = await this.backends.web.available();
-      if (av.ok) return { backend: 'web', models: await this.backends.web.listModels() };
+    if (!rawModels) throw new Error('No backend available to list models');
+
+    const cfg = this._config;
+    const enabledSet = new Set(cfg.enabledModels);
+    const annotated = rawModels.map((m) => {
+      const key = formatModelKey(m.provider, m.model);
+      const enabled = cfg.allowAllModels || enabledSet.has(key);
+      return {
+        ...m,
+        key,
+        enabled,
+        configuredDefault: key === cfg.defaultModel,
+      };
+    });
+    const enabledModelsList = annotated.filter((m) => m.enabled);
+    return {
+      backend: resolvedBackend,
+      models: includeDisabled ? annotated : enabledModelsList,
+      totalCatalogCount: annotated.length,
+      enabledCount: enabledModelsList.length,
+      allowAllModels: cfg.allowAllModels,
+      defaultModel: cfg.defaultModel,
+      enabledModels: [...cfg.enabledModels],
+    };
+  }
+
+  async getModelsUiPayload({ backend } = {}) {
+    await this.init();
+    const status = await this.status();
+    const config = await this.getModelConfig();
+    let catalogResult = null;
+    let catalogError = null;
+    try {
+      catalogResult = await this.listModels({ backend, includeDisabled: true });
+    } catch (err) {
+      catalogError = err?.message || String(err);
     }
-    if (this.backends.headless) {
-      return { backend: 'headless', models: await this.backends.headless.listModels() };
-    }
-    throw new Error('No backend available to list models');
+
+    const fallbackModels = config.enabledModels.map((key) => {
+      const { provider, model } = parseModelKey(key);
+      return {
+        key,
+        provider: provider || 'unknown',
+        model: model || key,
+        name: model || key,
+        reasoningEfforts: [],
+        enabled: true,
+        configuredDefault: key === config.defaultModel,
+        default: false,
+      };
+    });
+
+    return {
+      status,
+      config,
+      backend: catalogResult?.backend || null,
+      models: catalogResult ? catalogResult.models : fallbackModels,
+      totalCatalogCount: catalogResult ? catalogResult.totalCatalogCount : fallbackModels.length,
+      enabledCount: catalogResult ? catalogResult.enabledCount : fallbackModels.length,
+      ...(catalogError ? { catalogError } : {}),
+    };
   }
 
   async _selectBackend(requested = this.defaultBackend) {
@@ -316,23 +492,60 @@ export class SubagentManager {
       }
     }
 
-    // Model resolution
+    // Model resolution & allowlist enforcement
+    const cfg = this._config;
+    const explicitModel = Boolean(model);
     let effModel = model || preset.model;
     let effProvider = provider || preset.provider;
     const effEffort = reasoningEffort || preset.reasoningEffort;
 
+    if (!effModel && !cfg.allowAllModels && cfg.defaultModel) {
+      const parsed = parseModelKey(cfg.defaultModel);
+      effProvider = effProvider || parsed.provider;
+      effModel = parsed.model;
+    }
+
+    if (effModel && !effProvider && !cfg.allowAllModels) {
+      const matchingEnabled = cfg.enabledModels
+        .map(parseModelKey)
+        .filter((p) => p.model === effModel && p.provider);
+      if (matchingEnabled.length === 1) {
+        effProvider = matchingEnabled[0].provider;
+      }
+    }
+
     if (effModel && !effProvider) {
       try {
         const catalog = await client.listModels();
-        const found = catalog.find((m) => m.model === effModel);
+        const found = catalog.find((m) => m.model === effModel && (cfg.allowAllModels || cfg.enabledModels.includes(formatModelKey(m.provider, m.model))))
+          || catalog.find((m) => m.model === effModel);
         if (found) {
           effProvider = found.provider;
-        } else if (!model && preset.model) {
-          // Preset hint not in catalog: drop hint rather than failing
+        } else if (!explicitModel && preset.model) {
           effModel = undefined;
         }
       } catch {
         /* let createSession handle or report */
+      }
+    }
+
+    if (!cfg.allowAllModels && effModel) {
+      const key = formatModelKey(effProvider, effModel);
+      const isAllowed = effProvider
+        ? cfg.enabledModels.includes(key)
+        : cfg.enabledModels.some((entry) => parseModelKey(entry).model === effModel);
+
+      if (!isAllowed) {
+        if (!explicitModel && preset.model) {
+          const fallback = parseModelKey(cfg.defaultModel);
+          warnings.push(`Preset model "${key}" is disabled in plugin config; using default "${cfg.defaultModel}" instead.`);
+          effProvider = fallback.provider;
+          effModel = fallback.model;
+        } else {
+          throw new Error(
+            `Model "${key}" is not enabled in dsh-subagent config. Enabled models: ${cfg.enabledModels.join(', ')}. Use configure_models (or open "DSH Models") to enable it.`,
+          );
+        }
       }
     }
 
@@ -355,6 +568,10 @@ export class SubagentManager {
       ? `<subagent_instructions role="${roleLabel}">\n${effSys}\n</subagent_instructions>\n\n${prompt}`
       : prompt;
 
+    const normalizedModel = typeof sessionRes.model === 'string'
+      ? { provider: effProvider, model: sessionRes.model, ...(effEffort ? { reasoningEffort: effEffort } : {}) }
+      : sessionRes.model;
+
     const ts = this.now();
     const rec = {
       agentId,
@@ -366,7 +583,7 @@ export class SubagentManager {
       cwd: effCwd,
       baseCwd: cwd || process.cwd(),
       ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
-      model: sessionRes.model || (effModel ? { provider: effProvider, model: effModel, reasoningEffort: effEffort } : null),
+      model: normalizedModel || (effModel ? { provider: effProvider, model: effModel, reasoningEffort: effEffort } : null),
       state: 'running',
       createdAt: ts,
       updatedAt: ts,
@@ -411,11 +628,15 @@ export class SubagentManager {
     rec.updatedAt = startedAt;
     const turnRecord = { prompt: displayPrompt, startedAt, endedAt: null, finalText: '', usage: null, reason: null };
     rec.turns.push(turnRecord);
-    const activeFlag = { cancelRequested: false };
+    const turnToken = randomUUID();
+    const activeFlag = { turnToken, cancelRequested: false, superseded: false };
     this._activeTurns.set(rec.agentId, activeFlag);
 
+    const isCurrentTurn = () =>
+      !activeFlag.superseded && this._activeTurns.get(rec.agentId)?.turnToken === turnToken;
+
     const onEvent = (ev) => {
-      if (!ev || typeof ev !== 'object') return;
+      if (!ev || typeof ev !== 'object' || !isCurrentTurn()) return;
       rec.updatedAt = this.now();
       rec.events.push({ ...ev, ts: rec.updatedAt });
       if (rec.events.length > MAX_EVENTS) rec.events.splice(0, rec.events.length - MAX_EVENTS);
@@ -452,9 +673,11 @@ export class SubagentManager {
       .then(() => client.sendPrompt(rec.sessionId, wirePrompt, { onEvent, timeoutMs }))
       .then(async ({ done }) => {
         const res = await done;
-        this._activeTurns.delete(rec.agentId);
         turnRecord.endedAt = this.now();
-        turnRecord.reason = res?.reason || 'completed';
+        turnRecord.reason = activeFlag.superseded ? 'superseded' : (res?.reason || 'completed');
+        if (!isCurrentTurn()) return;
+
+        this._activeTurns.delete(rec.agentId);
         if (res?.finalText !== undefined && res.finalText !== '') {
           rec.lastText = res.finalText;
         }
@@ -489,9 +712,11 @@ export class SubagentManager {
         this._events.emit('agent:done', { agentId: rec.agentId, state: rec.state });
       })
       .catch(async (err) => {
-        this._activeTurns.delete(rec.agentId);
         turnRecord.endedAt = this.now();
-        turnRecord.reason = 'error';
+        turnRecord.reason = activeFlag.superseded ? 'superseded' : 'error';
+        if (!isCurrentTurn()) return;
+
+        this._activeTurns.delete(rec.agentId);
         rec.updatedAt = this.now();
         rec.state = activeFlag.cancelRequested ? 'cancelled' : 'error';
         rec.error = err?.message || String(err);
@@ -529,7 +754,10 @@ export class SubagentManager {
         if (rec.backend === 'headless') {
           // Headless steer aborts current child and starts a new turn
           const flag = this._activeTurns.get(rec.agentId);
-          if (flag) flag.cancelRequested = true;
+          if (flag) {
+            flag.superseded = true;
+            flag.cancelRequested = true;
+          }
           await client.abort(rec.sessionId);
           this._startTurn(rec, client, message, message, timeoutSeconds * 1000);
         } else {
@@ -687,12 +915,28 @@ export class SubagentManager {
         const rec = this._resolveAgent(agent);
         const client = this.backends[rec.backend];
         if (!client) throw new Error(`Backend "${rec.backend}" not configured`);
+        const cfg = this._config;
         let effProv = provider || rec.model?.provider;
         const effMod = model || rec.model?.model;
         if (!effMod) throw new Error('model is required (no previous model on agent)');
+        if (!effProv && !cfg.allowAllModels) {
+          const matching = cfg.enabledModels.map(parseModelKey).filter((p) => p.model === effMod && p.provider);
+          if (matching.length === 1) effProv = matching[0].provider;
+        }
         if (!effProv) {
           const catalog = await client.listModels();
           effProv = catalog.find((m) => m.model === effMod)?.provider;
+        }
+        if (!cfg.allowAllModels) {
+          const key = formatModelKey(effProv, effMod);
+          const allowed = effProv
+            ? cfg.enabledModels.includes(key)
+            : cfg.enabledModels.some((entry) => parseModelKey(entry).model === effMod);
+          if (!allowed) {
+            throw new Error(
+              `Model "${key}" is not enabled in dsh-subagent config. Enabled models: ${cfg.enabledModels.join(', ')}. Use configure_models (or open "DSH Models") to enable it.`,
+            );
+          }
         }
         const selected = await client.setModel(rec.sessionId, { provider: effProv, model: effMod, reasoningEffort });
         rec.model = selected || { provider: effProv, model: effMod, ...(reasoningEffort ? { reasoningEffort } : {}) };

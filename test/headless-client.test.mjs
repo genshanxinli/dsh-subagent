@@ -172,6 +172,7 @@ test('two turns: fresh session then resume with captured id; args, stdin, events
   assert.deepEqual(evs.filter((e) => e.type === 'tool_call').map((e) => e.status), ['started', 'done', 'started', 'error']);
   assert.equal(evs.find((e) => e.status === 'error').output, 'bad');
   assert.equal(evs.find((e) => e.type === 'usage').inputTokens, 10);
+  assert.equal(evs.find((e) => e.type === 'usage').usage.outputTokens, 5);
   assert.equal(evs.find((e) => e.type === 'text').delta, 'hello ');
   const l1 = lines()[0];
   assert.equal(l1.stdin, 'first "quoted" $prompt\nline2');

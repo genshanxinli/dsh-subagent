@@ -206,7 +206,7 @@ export class DshHeadlessClient {
     this._binPref = bin;
     this.dshHome = dshHome || process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
     this.webProfileDir = webProfileDir || path.join(this.dshHome, 'profiles', 'web');
-    this.home = home || path.join(os.homedir(), '.dsh-subagent');
+    this.home = home || path.join(process.env.DSH_SUBAGENT_HOME || path.join(os.homedir(), '.dsh-subagent'));
     this.sessions = new Map();
     this._avail = null;
   }
@@ -245,7 +245,7 @@ export class DshHeadlessClient {
       dshSessionId: null, state: 'idle', turnCount: 0, lastText: '', usage: null, toolCalls: 0,
       messages: [], child: null, aborting: null, pending: null, patchFiles: [],
     });
-    return { sessionId: id, model: model || null };
+    return { sessionId: id, model: { provider, model: model || null, reasoningEffort } };
   }
 
   _writePatch(s) {
@@ -313,7 +313,7 @@ export class DshHeadlessClient {
           else if (ev.phase === 'step_end' && ev.usage) {
             usage = ev.usage;
             s.usage = usage;
-            emit({ type: 'usage', ...normUsage(ev.usage) });
+            emit({ type: 'usage', ...normUsage(ev.usage), usage: normUsage(ev.usage) });
           }
           break;
         case 'thinking':

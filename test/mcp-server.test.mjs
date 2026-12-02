@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createMcpServer, TOOLS } from '../src/mcp-server.mjs';
+import { createMcpServer, MODELS_APP_URI, MCP_APP_MIME, TOOLS } from '../src/mcp-server.mjs';
 import { SubagentManager } from '../src/subagent-manager.mjs';
 
 const SERVER_PATH = fileURLToPath(new URL('../src/mcp-server.mjs', import.meta.url));
@@ -43,10 +43,32 @@ test('createMcpServer handles initialize, tools/list, tools/call, and progress n
     const init = await srv.handleMessage({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26' } });
     assert.equal(init.result.protocolVersion, '2025-03-26');
     assert.equal(init.result.serverInfo.name, 'dsh-subagent');
+    assert.deepEqual(init.result.capabilities.resources, {});
 
     const list = await srv.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(list.result.tools.length, 12);
-    assert.equal(TOOLS.length, 12);
+    assert.equal(list.result.tools.length, 14);
+    assert.equal(TOOLS.length, 14);
+    const cfgTool = list.result.tools.find((t) => t.name === 'configure_models');
+    assert.equal(cfgTool._meta.ui.resourceUri, MODELS_APP_URI);
+    assert.equal(cfgTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
+    const appSaveTool = list.result.tools.find((t) => t.name === 'app_save_model_config');
+    assert.deepEqual(appSaveTool._meta.ui.visibility, ['app']);
+
+    const resList = await srv.handleMessage({ jsonrpc: '2.0', id: 21, method: 'resources/list' });
+    assert.equal(resList.result.resources.length, 1);
+    assert.equal(resList.result.resources[0].uri, MODELS_APP_URI);
+    assert.equal(resList.result.resources[0].mimeType, MCP_APP_MIME);
+
+    const resRead = await srv.handleMessage({ jsonrpc: '2.0', id: 22, method: 'resources/read', params: { uri: MODELS_APP_URI } });
+    assert.equal(resRead.result.contents[0].mimeType, MCP_APP_MIME);
+    assert.match(resRead.result.contents[0].text, /DSH Subagent/);
+
+    const cfgCall = await srv.handleMessage({
+      jsonrpc: '2.0', id: 23, method: 'tools/call',
+      params: { name: 'configure_models', arguments: {} },
+    });
+    assert.equal(cfgCall.result.structuredContent.config.defaultModel, 'opendesign/deepseek-v4.1-flash');
+    assert.equal(cfgCall.result.structuredContent.models.length, 1);
 
     const inv = await srv.handleMessage({
       jsonrpc: '2.0', id: 3, method: 'tools/call',

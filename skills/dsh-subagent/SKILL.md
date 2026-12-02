@@ -5,7 +5,7 @@ description: Run DeepSeek Harness (dsh) subagents from Antigravity via the dsh-s
 
 # dsh-subagent runbook
 
-Tools (server `dsh-subagent`): `dsh_status`, `dsh_connect`, `list_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
+Tools (server `dsh-subagent`): `dsh_status`, `dsh_connect`, `list_models`, `configure_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
 Every `agent` argument accepts an agentId or a unique name.
 
 ## 1. Connect
@@ -14,9 +14,11 @@ Every `agent` argument accepts an agentId or a unique name.
 3. `dsh web` running but unauthenticated: ask the user for the launch URL printed by `dsh web` (contains a token), then `dsh_connect {launchUrl:"<url>"}`. Alternatively the user sets env `DSH_WEB_LAUNCH_URL` or `DSH_WEB_COOKIE` (also `DSH_WEB_URL`, default `http://127.0.0.1:3080`) before starting the plugin. Never bypass auth or read credential files.
 4. No web available: backend `auto` falls back to `dsh headless` (needs `dsh` on PATH or `DSH_BIN`). No live Web UI there. Force with `backend:"web"|"headless"` on `invoke` or env `DSH_BACKEND`.
 
-## 2. Models
-- `list_models {backend?}` → providers, models, `reasoningEfforts`, default.
-- Pass `provider`, `model`, `reasoningEffort` (`low|medium|high|max`) to `invoke`/`batch_invoke`/`define_type`.
+## 2. Models & Allowlist Config
+- By default, only `opendesign/deepseek-v4.1-flash` (default) and `opendesign/deepseek-v4.1-flash-eco` are enabled (saved in `~/.dsh-subagent/config.json`, or override via `DSH_ENABLED_MODELS`).
+- `list_models {backend?, includeDisabled?}` → returns enabled models by default; pass `includeDisabled: true` to view the full `dsh` catalog.
+- `configure_models` → opens the interactive **DSH Models** MCP App UI (also in the sidebar / side-pane "+" menu) to check/uncheck enabled models, toggle `allowAllModels`, pick `defaultModel`, or `reset: true` back to the 2 default models.
+- Pass `provider`, `model`, `reasoningEffort` (`low|medium|high|max`) to `invoke`/`batch_invoke`/`define_type`. Disabled models are rejected unless enabled in config.
 - Mid-session: `manage_subagents {action:"set_model", agent, provider?, model?, reasoningEffort?}`. Headless applies it next turn. Side effect: on the web backend, selecting a model may also change the user's `dsh web` default selection; mention it if relevant.
 
 ## 3. Types
@@ -38,10 +40,10 @@ Every `agent` argument accepts an agentId or a unique name.
 ## 6. Wait and observe
 - `wait_subagents {agents?, mode?:"any"|"all", timeoutSeconds?=600}` → `{done:[results], pending:[ids], timedOut}`. Event-driven, no polling. On `timedOut`, call it again or steer.
 - `inspect_subagent {agent, events?:n, messages?:bool}` for a one-off look (state, last text, tool calls, tokens, model, `webUrl`). Never loop it.
-- `manage_subagents` actions: `list`, `status`, `inspect`, `cancel`, `kill`, `set_model`, `archive`, `cleanup`.
+- `manage_subagents` actions: `list`, `status`, `inspect`, `cancel`, `kill`, `kill_all`, `set_model`, `archive`, `cleanup`.
 
 ## 7. Safe parallel coding (git worktrees)
-1. `invoke`/`batch_invoke` with `isolation:"worktree"` (or type `coder`); each agent gets branch `dsh/<id>` in its own worktree.
+1. `invoke`/`batch_invoke` with `workspace:"worktree"` per task (or type `coder`); each agent gets branch `dsh/<id>` in its own worktree.
 2. `wait_subagents`.
 3. `worktree {action:"status", agent}` then `{action:"diff", agent}`; review (optionally via a `reviewer` agent) and summarize for the user.
 4. `{action:"merge_check", agent}` → `{clean, conflicts}`. If conflicts, `send_message` the agent to rebase/resolve.

@@ -1,7 +1,7 @@
 # dsh-subagent (DeepSeek Harness subagents)
 
-MCP server `dsh-subagent` drives the user's `dsh` (DeepSeek Harness) as subagents. 12 tools:
-`dsh_status`, `dsh_connect`, `list_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
+MCP server `dsh-subagent` drives the user's `dsh` (DeepSeek Harness) as subagents. Core tools:
+`dsh_status`, `dsh_connect`, `list_models`, `configure_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
 Full runbook: skill `dsh-subagent`.
 
 ## Prefer these tools when
@@ -14,7 +14,7 @@ Otherwise use Antigravity's native subagents.
 
 ## Workflow
 1. `dsh_status` once per session (web vs headless; headless fallback is automatic).
-2. Pick a type (`list_types`; built-ins: `general`, `explorer`, `coder`, `reviewer`, `debugger`, `tester`, `planner`, `fast`) and optionally a model (`list_models`).
+2. Pick a type (`list_types`; built-ins: `general`, `explorer`, `coder`, `reviewer`, `debugger`, `tester`, `planner`, `fast`) and optionally a model (`list_models`). By default only `opendesign/deepseek-v4.1-flash` (default) and `opendesign/deepseek-v4.1-flash-eco` are enabled; use `configure_models` (or the "DSH Models" UI panel) to enable/disable models or change the default.
 3. `invoke` (async default; `mode:"sync"` for short tasks) or `batch_invoke` for N independent tasks.
 4. Give every subagent a self-contained prompt: goal, paths, constraints, expected concise output.
 5. **Share the returned `webUrl` with the user** so they can watch live.

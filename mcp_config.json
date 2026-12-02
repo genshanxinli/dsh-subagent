@@ -9,6 +9,7 @@
         "dsh_status": { "eager": true },
         "dsh_connect": { "eager": true },
         "list_models": { "eager": true },
+        "configure_models": { "eager": true },
         "define_type": { "eager": true },
         "list_types": { "eager": true },
         "invoke": { "eager": true },

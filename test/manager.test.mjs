@@ -174,7 +174,7 @@ test('send_message: idle continuation, queued while running, steer with interrup
 
 test('manage_subagents: list, set_model, cancel, kill, kill_all', async () => {
   const web = makeMockBackend('web', { delayMs: 80 });
-  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+  const mgr = new SubagentManager({ home: tmp, backends: { web }, modelConfig: { allowAllModels: true } });
 
   const a1 = await mgr.invoke({ prompt: 'p1', name: 'a1' });
   const sw = await mgr.manage({ action: 'set_model', agent: 'a1', model: 'deepseek-reasoner', reasoningEffort: 'high' });
@@ -193,12 +193,12 @@ test('manage_subagents: list, set_model, cancel, kill, kill_all', async () => {
 test('worktree isolation: create, diff, merge_check, land, cleanup + non-git fallback', async () => {
   const repo = path.join(tmp, 'repo');
   await fs.mkdir(repo);
-  await git(['init', '-q', '-b', 'main'], repo);
-  await git(['config', 'user.name', 't'], repo);
-  await git(['config', 'user.email', 't@t'], repo);
+  await git(['init', '-q', '-b', 'main'], { cwd: repo });
+  await git(['config', 'user.name', 't'], { cwd: repo });
+  await git(['config', 'user.email', 't@t'], { cwd: repo });
   await fs.writeFile(path.join(repo, 'f.txt'), 'base\n');
-  await git(['add', '-A'], repo);
-  await git(['commit', '-qm', 'init'], repo);
+  await git(['add', '-A'], { cwd: repo });
+  await git(['commit', '-qm', 'init'], { cwd: repo });
 
   const web = makeMockBackend('web', { delayMs: 10 });
   const wm = new WorktreeManager({ root: path.join(tmp, 'wts') });
@@ -234,4 +234,57 @@ test('rehydration marks stale running agents as error', async () => {
   const info = await mgr.inspect('stale');
   assert.equal(info.state, 'error');
   assert.match(info.error, /exited/);
+});
+
+test('model allowlist: defaults to flash + flash-eco, enforces on invoke/set_model, persists config', async () => {
+  const web = makeMockBackend('web', { delayMs: 10 });
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  const cfg = await mgr.getModelConfig();
+  assert.deepEqual(cfg.enabledModels, ['opendesign/deepseek-v4.1-flash', 'opendesign/deepseek-v4.1-flash-eco']);
+  assert.equal(cfg.defaultModel, 'opendesign/deepseek-v4.1-flash');
+  assert.equal(cfg.allowAllModels, false);
+
+  const listed = await mgr.listModels();
+  assert.equal(listed.totalCatalogCount, 2);
+  assert.equal(listed.enabledCount, 1); // only flash-eco is in mock catalog out of the 2 defaults
+  assert.equal(listed.models[0].model, 'deepseek-v4.1-flash-eco');
+
+  const fullListed = await mgr.listModels({ includeDisabled: true });
+  assert.equal(fullListed.models.length, 2);
+  assert.equal(fullListed.models.find((m) => m.model === 'deepseek-reasoner').enabled, false);
+
+  // Default invoke uses opendesign/deepseek-v4.1-flash
+  await mgr.invoke({ prompt: 'default model check', mode: 'sync' });
+  const firstCreate = web.calls.find((c) => c.op === 'createSession');
+  assert.equal(firstCreate.opts.provider, 'opendesign');
+  assert.equal(firstCreate.opts.model, 'deepseek-v4.1-flash');
+
+  // Disabled model is rejected on invoke and set_model
+  await assert.rejects(
+    () => mgr.invoke({ prompt: 'blocked', model: 'deepseek-reasoner', mode: 'sync' }),
+    /not enabled/,
+  );
+  const w = await mgr.invoke({ prompt: 'ok', model: 'deepseek-v4.1-flash-eco', mode: 'async' });
+  await assert.rejects(
+    () => mgr.manage({ action: 'set_model', agent: w.agentId, model: 'deepseek-reasoner' }),
+    /not enabled/,
+  );
+
+  // Enable deepseek-reasoner & verify persistence across restart
+  await mgr.setModelConfig({
+    enabledModels: ['opendesign/deepseek-v4.1-flash', 'opendesign/deepseek-reasoner'],
+    defaultModel: 'opendesign/deepseek-reasoner',
+    allowAllModels: false,
+  });
+  const mgr2 = new SubagentManager({ home: tmp, backends: { web } });
+  const cfg2 = await mgr2.getModelConfig();
+  assert.equal(cfg2.defaultModel, 'opendesign/deepseek-reasoner');
+  const allowedNow = await mgr2.invoke({ prompt: 'now allowed', mode: 'sync' });
+  assert.equal(allowedNow.model.model, 'deepseek-reasoner');
+
+  // Reset restores default 2 models
+  const resetRes = await mgr2.setModelConfig({ reset: true });
+  assert.deepEqual(resetRes.config.enabledModels, ['opendesign/deepseek-v4.1-flash', 'opendesign/deepseek-v4.1-flash-eco']);
+  assert.equal(resetRes.config.defaultModel, 'opendesign/deepseek-v4.1-flash');
 });
