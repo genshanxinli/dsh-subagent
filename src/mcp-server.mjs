@@ -212,7 +212,7 @@ export const TOOLS = [
   },
   {
     name: 'wait_subagents',
-    description: 'Wait without polling for one (any) or all specified subagents (or all running subagents if omitted) to finish.',
+    description: 'Wait without polling for one (any) or all specified subagents (or all running subagents if omitted) to finish. If timedOut:true and your host has a native schedule timer, schedule a wakeup and end your turn (0 tokens) instead of chaining back-to-back wait_subagents calls.',
     inputSchema: {
       type: 'object',
       properties: {

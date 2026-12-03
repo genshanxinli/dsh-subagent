@@ -38,7 +38,7 @@ Every `agent` argument accepts an agentId or a unique name.
 - running + `interrupt:false` → queued for after the current turn.
 
 ## 6. Wait and observe
-- `wait_subagents {agents?, mode?:"any"|"all", timeoutSeconds?=600}` → `{done:[results], pending:[ids], timedOut}`. Event-driven, no polling. On `timedOut`, the subagent keeps running — call `wait_subagents` again or steer.
+- `wait_subagents {agents?, mode?:"any"|"all", timeoutSeconds?=600}` → `{done:[results], pending:[ids], timedOut}`. Event-driven, no polling. In Antigravity (which drops MCP calls around 180s), use `timeoutSeconds: 120`–`150` for the initial wait; if `timedOut:true`, do **not** loop `wait_subagents` back-to-back — call native `schedule` (`DurationSeconds: 180..300`) and end your turn to sleep at 0 tokens, then check `manage_subagents {action:"status"}` on wakeup and back off (`300`–`600s`) if still running. (Only chain `wait_subagents` when the host has no `schedule` tool.)
 - `inspect_subagent {agent, events?:n, messages?:bool}` for a one-off look (state, last text, tool calls, tokens, model, `webUrl`). Never loop it.
 - `manage_subagents` actions: `list`, `status`, `inspect`, `cancel`, `kill`, `kill_all`, `set_model`, `archive`, `cleanup`.
 
