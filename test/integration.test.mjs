@@ -17,14 +17,14 @@ function startMockWebServer() {
   return new Promise((resolve) => {
     const srv = http.createServer(async (req, res) => {
       const url = new URL(req.url, 'http://127.0.0.1');
-      if (req.method === 'GET' && url.pathname === '/connect') {
+      if (req.method === 'GET' && ((url.pathname === '/' && url.searchParams.has('token')) || url.pathname === '/connect')) {
         if (url.searchParams.get('token') !== 'test-tok') {
           res.writeHead(401);
           res.end('unauthorized');
           return;
         }
-        res.writeHead(302, {
-          location: './api/remote.mux',
+        res.writeHead(url.pathname === '/' ? 303 : 302, {
+          location: url.pathname === '/' ? './' : './api/remote.mux',
           'set-cookie': 'dsh-auth-test=valid-cookie; Path=/; HttpOnly',
         });
         res.end();

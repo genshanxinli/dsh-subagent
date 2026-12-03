@@ -30,6 +30,15 @@ before(async () => {
   tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'dshweb-'));
   server = http.createServer((req, res) => {
     const url = new URL(req.url, 'http://x');
+    if (req.method === 'GET' && url.pathname === '/' && url.searchParams.has('token')) {
+      calls.push({ indexToken: url.search, origin: req.headers.origin, method: req.method });
+      if (url.searchParams.get('token') !== TOKEN) { res.writeHead(401); return res.end('no'); }
+      res.writeHead(303, {
+        location: './',
+        'set-cookie': ['dsh-auth-old=; Max-Age=0; Path=/', `${COOKIE}=${COOKIE_VAL}; Path=/; HttpOnly`],
+      });
+      return res.end();
+    }
     if (url.pathname === '/connect') {
       calls.push({ connect: url.search, origin: req.headers.origin, method: req.method });
       if (url.searchParams.get('token') !== TOKEN) { res.writeHead(401); return res.end('no'); }
@@ -108,7 +117,7 @@ after(async () => { server.close(); await fs.rm(tmp, { recursive: true, force: t
 const reset = () => { calls = []; events = []; running = false; pending = []; };
 const mk = (o = {}) => new DshWebClient({ baseUrl: base, launchUrl: '', token: '', cookie: '', authFile: path.join(tmp, `auth-${Math.random()}.json`), ...o });
 
-test('connect exchanges launch URL via /connect, persists 0600 auth', async () => {
+test('connect exchanges launch URL via /?token=T for persistent cookie, persists 0600 auth', async () => {
   reset();
   const authFile = path.join(tmp, 'a1', 'auth.json');
   const c = mk({ authFile });
@@ -117,7 +126,7 @@ test('connect exchanges launch URL via /connect, persists 0600 auth', async () =
   assert.equal(r.authenticated, true);
   assert.equal(r.modelsCount, 2);
   assert.equal(r.defaultModel, 'p1/m1');
-  assert.match(calls[0].connect, /token=launch-token&interactions=none/);
+  assert.match(calls[0].indexToken, /token=launch-token/);
   assert.equal(calls[0].origin, undefined);
   assert.equal(calls[0].method, 'GET');
   const st = await fs.stat(authFile);
@@ -127,6 +136,24 @@ test('connect exchanges launch URL via /connect, persists 0600 auth', async () =
   // a fresh client reuses the saved cookie
   const c2 = mk({ authFile });
   assert.equal((await c2.available()).ok, true);
+});
+
+test('connect falls back to /connect when GET / sets no dsh-auth cookie', async () => {
+  reset();
+  const authFile = path.join(tmp, 'a2', 'auth.json');
+  const c = mk({
+    authFile,
+    fetchImpl: (url, init) => {
+      if (new URL(url).pathname === '/') {
+        return Promise.resolve(new Response('not found', { status: 404 }));
+      }
+      return globalThis.fetch(url, init);
+    },
+  });
+  const r = await c.connect({ launchUrl: `${base}/?token=${TOKEN}` });
+  assert.equal(r.ok, true);
+  assert.equal(r.authenticated, true);
+  assert.match(calls[0].connect, /token=launch-token&interactions=none/);
 });
 
 test('bad token reports 401', async () => {

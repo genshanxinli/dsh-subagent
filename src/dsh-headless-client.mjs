@@ -182,13 +182,22 @@ const yq = (s) => JSON.stringify(String(s)); // JSON strings are valid YAML doub
 /** Build a headless patch overlay (top-level YAML array). */
 export function buildHeadlessPatchYaml({ provider, model, reasoningEffort, webPatchPath } = {}) {
   const parts = [];
+  const web = parseWebProfileModels(webPatchPath || DEFAULT_WEB_PATCH());
   if (provider && model) {
+    let resolvedProvider = provider;
+    if (web.models.length > 0 && !web.models.some((m) => m.provider === provider)) {
+      const norm = (s) => String(s).replace(/[-_]/g, '').toLowerCase();
+      const target = norm(provider);
+      const match =
+        web.models.find((m) => m.model === model && norm(m.provider) === target) ||
+        web.models.find((m) => norm(m.provider) === target);
+      if (match) resolvedProvider = match.provider;
+    }
     let s = '- id: agent-default-model\n  name: "@deepseek-ai/dsh-agent-default-model"\n  config:\n';
-    s += `    provider: ${yq(provider)}\n    model: ${yq(model)}\n`;
+    s += `    provider: ${yq(resolvedProvider)}\n    model: ${yq(model)}\n`;
     if (reasoningEffort) s += `    reasoningEffort: ${yq(reasoningEffort)}\n`;
     parts.push(s.replace(/\n$/, ''));
   }
-  const web = parseWebProfileModels(webPatchPath || DEFAULT_WEB_PATCH());
   if (web.llmPiAiBlock) parts.push(web.llmPiAiBlock);
   if (!parts.length) return '[]\n';
   return parts.join('\n') + '\n';
@@ -267,8 +276,9 @@ export class DshHeadlessClient {
     const emit = (ev) => { try { onEvent?.(ev); } catch { /* listener errors ignored */ } };
 
     const patchFile = this._writePatch(s);
-    const args = ['--profile', 'headless', '--json'];
+    const args = ['--profile', 'headless'];
     if (patchFile) args.push('--patch', patchFile);
+    args.push('--json');
     if (s.dshSessionId) args.push('--session-id', s.dshSessionId);
     if (s.permissionMode) args.push('--permission-mode', s.permissionMode);
     if (s.approvalPolicy) args.push('--approval-policy', s.approvalPolicy);
@@ -373,16 +383,24 @@ export class DshHeadlessClient {
         s.kill = null;
         const aborted = !!s.aborting;
         s.aborting = null;
-        let reason = finalEv ? finalEv.reason : null;
+        const rawReason = finalEv ? finalEv.reason : null;
+        let reason = typeof rawReason === 'string'
+          ? rawReason
+          : (rawReason && typeof rawReason === 'object' && typeof rawReason.kind === 'string' ? rawReason.kind : null);
         let finalText = finalEv ? (finalEv.text ?? '') : assistantText;
+        if (rawReason && typeof rawReason === 'object' && rawReason.kind === 'error' && !errMsg) {
+          const e = rawReason.error;
+          errMsg = (typeof e === 'string' ? e : (e?.message || (e ? JSON.stringify(e) : ''))) || 'headless turn error';
+          emit({ type: 'error', message: errMsg });
+        }
         if (spawnErr) { errMsg = spawnErr.message; emit({ type: 'error', message: errMsg }); }
         if (timedOut) { reason = 'timeout'; emit({ type: 'error', message: `turn timed out after ${timeoutMs}ms` }); }
         else if (aborted) reason = 'aborted';
-        else if (!finalEv && code !== 0 && !errMsg) {
+        else if (code !== 0 && !errMsg) {
           errMsg = `dsh exited with code ${code}${signal ? ' (' + signal + ')' : ''}: ${stderr.trim().slice(-500)}`;
           emit({ type: 'error', message: errMsg });
         }
-        if (!reason && !finalEv) reason = errMsg ? 'error' : (code === 0 ? 'completed' : 'error');
+        if (!reason) reason = errMsg ? 'error' : (code === 0 ? 'completed' : 'error');
         s.state = aborted ? 'aborted' : (timedOut || errMsg || code !== 0) ? 'error' : 'idle';
         s.lastText = finalText;
         s.messages.push({ role: 'assistant', text: finalText, turnId, reason });

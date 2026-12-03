@@ -62,6 +62,7 @@ process.stdin.on('end', () => {
   if (mode === 'hang') { out({type:'session', sessionId:'session-abc', cwd: process.cwd()}); process.on('SIGTERM', () => process.exit(143)); setInterval(()=>{}, 1000); return; }
   if (mode === 'stubborn') { out({type:'session', sessionId:'session-abc', cwd: process.cwd()}); process.on('SIGTERM', () => {}); setInterval(()=>{}, 1000); return; }
   if (mode === 'fail') { process.stderr.write('boom\\n'); process.exit(2); }
+  if (mode === 'structured-err') { out({type:'session', sessionId:'session-abc', cwd: process.cwd()}); out({type:'final', sessionId:'session-abc', reason:{kind:'error', error:{message:'missing api key', code:'MISSING_CREDENTIAL'}}, text:''}); process.exit(1); }
   out({type:'session', sessionId:'session-abc', cwd: process.cwd()});
   out({type:'status', phase:'turn_start', turn:1});
   process.stdout.write('not json garbage\\n');
@@ -130,6 +131,8 @@ test('buildHeadlessPatchYaml', () => {
   assert.match(y, /^- id: agent-default-model/);
   assert.match(y, /reasoningEffort: "high"/);
   assert.match(y, /- id: llm-pi-ai/);
+  const aliased = buildHeadlessPatchYaml({ provider: 'opendesign', model: 'm-two', webPatchPath: path.join(web, 'cordis.patch.yml') });
+  assert.match(aliased, /provider: "open-design"/);
   assert.equal(buildHeadlessPatchYaml({ webPatchPath: '/nonexistent' }), '[]\n');
 });
 
@@ -178,7 +181,9 @@ test('two turns: fresh session then resume with captured id; args, stdin, events
   assert.equal(l1.stdin, 'first "quoted" $prompt\nline2');
   assert.equal(l1.cwd, cwd);
   assert.ok(!l1.args.includes('--session-id'));
-  assert.deepEqual(l1.args.slice(0, 3), ['--profile', 'headless', '--json']);
+  assert.deepEqual(l1.args.slice(0, 2), ['--profile', 'headless']);
+  assert.equal(l1.args.indexOf('--patch'), 2);
+  assert.ok(l1.args.indexOf('--patch') < l1.args.indexOf('--json'));
   assert.equal(l1.args.at(-1), '-');
   assert.equal(l1.args[l1.args.indexOf('--permission-mode') + 1], 'auto');
   assert.equal(l1.args[l1.args.indexOf('--approval-policy') + 1], 'never');
@@ -218,6 +223,18 @@ test('non-zero exit produces error event and result', async () => {
   assert.equal(r.reason, 'error');
   assert.match(r.stderr, /boom/);
   assert.ok(evs.some((e) => e.type === 'error' && /code 2/.test(e.message)));
+  assert.equal((await c.getState(sessionId)).state, 'error');
+});
+
+test('structured final.reason error object surfaces clear message', async () => {
+  const c = mk();
+  const { sessionId } = await c.createSession({ cwd: tmp });
+  const evs = [];
+  const r = await (await c.sendPrompt(sessionId, 'structured-err', { onEvent: (e) => evs.push(e) })).done;
+  assert.equal(r.exitCode, 1);
+  assert.equal(r.reason, 'error');
+  assert.equal(r.error, 'missing api key');
+  assert.ok(evs.some((e) => e.type === 'error' && e.message === 'missing api key'));
   assert.equal((await c.getState(sessionId)).state, 'error');
 });
 

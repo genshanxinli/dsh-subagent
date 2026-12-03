@@ -19,7 +19,7 @@
 
 ## 连接 dsh web
 1. 运行 `dsh_status` 查看 web / headless 状态。
-2. 若 `dsh web` 未认证：把 `dsh web` 启动时打印的 launch URL 提供给 agent，调用 `dsh_connect`；或设置环境变量 `DSH_WEB_LAUNCH_URL` / `DSH_WEB_COOKIE`。插件不会绕过认证。
+2. 若 `dsh web` 未认证：把 `dsh web` 启动时打印的 launch URL 提供给 agent，调用 `dsh_connect` 换取持久化签名 Cookie（默认 30 天有效，重启 `dsh web` 后仍可继续使用）；或设置环境变量 `DSH_WEB_LAUNCH_URL` / `DSH_WEB_COOKIE`。插件不会绕过认证。
 3. web 不可用时 `DSH_BACKEND=auto` 自动使用 `dsh headless`（无 Web UI）。
 
 ## 模型白名单与可视化配置页面（DSH Models）

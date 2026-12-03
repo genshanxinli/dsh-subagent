@@ -1,5 +1,6 @@
 // DshWebClient — backend for a running `dsh web` (Typert RPC over HTTP).
-// Zero dependencies. Auth is strictly the sanctioned launch-token exchange (GET /connect?token=T).
+// Zero dependencies. Auth exchanges the launch token via GET /?token=T for a
+// persistent signed cookie (survives restarts), with fallback to GET /connect?token=T.
 //
 // Verified wire shapes (compiled descriptors, dsh-api-*/lib/typert.remote-client.d.ts):
 //   POST /api/<ns>/<method>  body {type:'client-request',rpcId,method:'ns/method',payload:{args}}
@@ -30,6 +31,20 @@ export class DshAuthError extends DshRpcError {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const trimSlash = (u) => String(u).replace(/\/+$/, '');
+
+function extractDshAuthCookie(res) {
+  const setCookies = typeof res.headers.getSetCookie === 'function'
+    ? res.headers.getSetCookie()
+    : [res.headers.get('set-cookie')].filter(Boolean);
+  for (const raw of setCookies) {
+    const pair = String(raw).split(';')[0].trim();
+    const eq = pair.indexOf('=');
+    if (eq > 0 && pair.startsWith('dsh-auth-') && pair.slice(eq + 1).length > 0) {
+      return pair;
+    }
+  }
+  return undefined;
+}
 
 function sumUsage(a, b) {
   if (!b || typeof b !== 'object') return a;
@@ -170,14 +185,20 @@ export class DshWebClient {
         if (!this.cookie) return { ok: false, baseUrl: this.baseUrl, authenticated: false, error: 'cookie must be name=value' };
         this.explicitCookie = true;
       } else if (token) {
-        const res = await this.fetch(`${this.baseUrl}/connect?token=${encodeURIComponent(token)}&interactions=none`, { redirect: 'manual' });
+        const res = await this.fetch(`${this.baseUrl}/?token=${encodeURIComponent(token)}`, { redirect: 'manual' });
         if (res.status === 401 || res.status === 403) {
           return { ok: false, baseUrl: this.baseUrl, authenticated: false, error: 'launch token rejected (401). Use the fresh URL printed by `dsh web`.' };
         }
-        const setCookies = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [res.headers.get('set-cookie')].filter(Boolean);
-        const pair = setCookies.map((c) => c.split(';')[0].trim()).find((c) => c.startsWith('dsh-auth-'));
+        let pair = extractDshAuthCookie(res);
         if (!pair) {
-          return { ok: false, baseUrl: this.baseUrl, authenticated: false, error: `no dsh-auth cookie in /connect response (HTTP ${res.status})` };
+          const res2 = await this.fetch(`${this.baseUrl}/connect?token=${encodeURIComponent(token)}&interactions=none`, { redirect: 'manual' });
+          if (res2.status === 401 || res2.status === 403) {
+            return { ok: false, baseUrl: this.baseUrl, authenticated: false, error: 'launch token rejected (401). Use the fresh URL printed by `dsh web`.' };
+          }
+          pair = extractDshAuthCookie(res2);
+          if (!pair) {
+            return { ok: false, baseUrl: this.baseUrl, authenticated: false, error: `no dsh-auth cookie in token exchange response (HTTP ${res2.status})` };
+          }
         }
         this.cookie = pair;
         this._autoExchanged = true;
