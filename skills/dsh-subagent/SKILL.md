@@ -38,7 +38,8 @@ Every `agent` argument accepts an agentId or a unique name.
 - running + `interrupt:false` → queued for after the current turn.
 
 ## 6. Wait and observe
-- `wait_subagents {agents?, mode?:"any"|"all", timeoutSeconds?=600}` → `{done:[results], pending:[ids], timedOut}`. Event-driven, no polling. In Antigravity (which drops MCP calls around 180s), use `timeoutSeconds: 120`–`150` for the initial wait; if `timedOut:true`, do **not** loop `wait_subagents` back-to-back — call native `schedule` (`DurationSeconds: 180..300`) and end your turn to sleep at 0 tokens, then check `manage_subagents {action:"status"}` on wakeup and back off (`300`–`600s`) if still running. (Only chain `wait_subagents` when the host has no `schedule` tool.)
+- **Event-driven background waiter (recommended in Antigravity)**: `node ~/.gemini/config/plugins/dsh-subagent/src/wait-cli.mjs --agent <id|name,...> [--session <id,...>] [--mode all|any]` — run via background `run_command` (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 900`) and end your turn. It subscribes to `dsh web`'s `session/wait` long-poll (or `fs.watch` on headless) with 0 polling and exits immediately on completion, triggering Antigravity's reactive wakeup with 0 idle tokens and no 180s MCP timeout.
+- `wait_subagents {agents?, mode?:"any"|"all", timeoutSeconds?=600}` → `{done:[results], pending:[ids], timedOut}`. Event-driven MCP tool, best for short tasks (`timeoutSeconds: 120`–`150` in Antigravity). Never tight-loop it.
 - `inspect_subagent {agent, events?:n, messages?:bool}` for a one-off look (state, last text, tool calls, tokens, model, `webUrl`). Never loop it.
 - `manage_subagents` actions: `list`, `status`, `inspect`, `cancel`, `kill`, `kill_all`, `set_model`, `archive`, `cleanup`.
 
