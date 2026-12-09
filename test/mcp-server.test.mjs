@@ -107,6 +107,15 @@ test('createMcpServer handles initialize, tools/list, tools/call, and progress n
     });
     assert.equal(respRes.result.isError, true);
     assert.match(respRes.result.content[0].text, /respondInteraction/);
+
+    const mcpCfg = JSON.parse(await fs.readFile(new URL('../mcp_config.json', import.meta.url), 'utf8'));
+    const cfgTools = mcpCfg.mcpServers['dsh-subagent'].tools;
+    for (const t of TOOLS) {
+      const appOnly = Array.isArray(t._meta?.ui?.visibility) && t._meta.ui.visibility.length === 1 && t._meta.ui.visibility[0] === 'app';
+      if (!appOnly) {
+        assert.ok(cfgTools[t.name], `mcp_config.json missing tool "${t.name}"`);
+      }
+    }
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }

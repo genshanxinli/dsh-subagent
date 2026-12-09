@@ -15,6 +15,7 @@
         "invoke": { "eager": true },
         "batch_invoke": { "eager": true },
         "send_message": { "eager": true },
+        "respond_interaction": { "eager": true },
         "wait_subagents": { "eager": true },
         "inspect_subagent": { "eager": true },
         "manage_subagents": { "eager": true },
