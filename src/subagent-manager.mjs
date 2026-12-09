@@ -17,6 +17,25 @@ import { NotAGitRepoError, git } from './worktree-manager.mjs';
 const TERMINAL_OR_READY = new Set(['done', 'idle', 'error', 'cancelled', 'input-required']);
 const MAX_EVENTS = 200;
 
+function summarizePendingInteractions(pendingInteractions, interactionError) {
+  if (Array.isArray(pendingInteractions) && pendingInteractions.length > 0) {
+    const first = pendingInteractions[0];
+    if (first.kind === 'question') {
+      const firstQ = first.questions?.[0]?.question;
+      return firstQ ? `Waiting for user question: ${firstQ}` : 'Waiting for user question in dsh web UI';
+    }
+    if (first.kind === 'approval') {
+      return first.toolName
+        ? `Waiting for approval on tool "${first.toolName}"`
+        : 'Waiting for approval in dsh web UI';
+    }
+  }
+  if (interactionError) {
+    return `Waiting for human approval/input in dsh web UI (${interactionError})`;
+  }
+  return 'Waiting for human approval/input in dsh web UI';
+}
+
 export function formatModelKey(provider, model) {
   if (!model) return '';
   return provider ? `${provider}/${model}` : model;
@@ -669,6 +688,8 @@ export class SubagentManager {
       toolCalls: [],
       events: [],
       queuedMessages: [],
+      pendingInteractions: [],
+      lastSeq: -1,
       usage: null,
       lastText: '',
       error: null,
@@ -703,9 +724,47 @@ export class SubagentManager {
     const startedAt = this.now();
     rec.state = 'running';
     rec.error = null;
+    rec.pendingInteractions = [];
     rec.updatedAt = startedAt;
     const turnRecord = { prompt: displayPrompt, startedAt, endedAt: null, finalText: '', usage: null, reason: null };
     rec.turns.push(turnRecord);
+    this._attachTurn(
+      rec,
+      client,
+      turnRecord,
+      ({ onEvent }) => client.sendPrompt(rec.sessionId, wirePrompt, { onEvent, timeoutMs }),
+      { resetLastText: true },
+    );
+  }
+
+  _resumeTurn(rec, client, timeoutMs) {
+    if (typeof client.resumeTurn !== 'function') return;
+    const now = this.now();
+    rec.state = 'running';
+    rec.error = null;
+    rec.pendingInteractions = [];
+    rec.updatedAt = now;
+    let turnRecord = rec.turns.at(-1);
+    if (!turnRecord || turnRecord.endedAt) {
+      if (turnRecord && turnRecord.reason === 'input-required') {
+        turnRecord.endedAt = null;
+        turnRecord.reason = null;
+      } else {
+        turnRecord = { prompt: '[resumed]', startedAt: now, endedAt: null, finalText: rec.lastText || '', usage: rec.usage, reason: null };
+        rec.turns.push(turnRecord);
+      }
+    }
+    const baselineSeq = typeof rec.lastSeq === 'number' && rec.lastSeq >= 0 ? rec.lastSeq : undefined;
+    this._attachTurn(
+      rec,
+      client,
+      turnRecord,
+      ({ onEvent }) => client.resumeTurn(rec.sessionId, { baselineSeq, onEvent, timeoutMs }),
+      { resetLastText: false },
+    );
+  }
+
+  _attachTurn(rec, client, turnRecord, runFn, { resetLastText = true } = {}) {
     const turnToken = randomUUID();
     const activeFlag = { turnToken, cancelRequested: false, superseded: false };
     this._activeTurns.set(rec.agentId, activeFlag);
@@ -716,6 +775,9 @@ export class SubagentManager {
     const onEvent = (ev) => {
       if (!ev || typeof ev !== 'object' || !isCurrentTurn()) return;
       rec.updatedAt = this.now();
+      if (typeof ev.seq === 'number') {
+        rec.lastSeq = Math.max(typeof rec.lastSeq === 'number' ? rec.lastSeq : -1, ev.seq);
+      }
       rec.events.push({ ...ev, ts: rec.updatedAt });
       if (rec.events.length > MAX_EVENTS) rec.events.splice(0, rec.events.length - MAX_EVENTS);
 
@@ -748,11 +810,13 @@ export class SubagentManager {
       this._events.emit('agent:event', { agentId: rec.agentId, event: ev });
     };
 
-    // Clear lastText for the new turn accumulation while keeping turns history
-    rec.lastText = '';
+    if (resetLastText) {
+      // Clear lastText for the new turn accumulation while keeping turns history
+      rec.lastText = '';
+    }
 
     Promise.resolve()
-      .then(() => client.sendPrompt(rec.sessionId, wirePrompt, { onEvent, timeoutMs }))
+      .then(() => runFn({ onEvent }))
       .then(async ({ done }) => {
         const res = await done;
         turnRecord.endedAt = this.now();
@@ -760,6 +824,9 @@ export class SubagentManager {
         if (!isCurrentTurn()) return;
 
         this._activeTurns.delete(rec.agentId);
+        if (typeof res?.lastSeq === 'number') {
+          rec.lastSeq = Math.max(typeof rec.lastSeq === 'number' ? rec.lastSeq : -1, res.lastSeq);
+        }
         if (res?.finalText !== undefined && res.finalText !== '') {
           rec.lastText = res.finalText;
         }
@@ -773,14 +840,19 @@ export class SubagentManager {
 
         if (activeFlag.cancelRequested || res?.reason === 'aborted') {
           rec.state = 'cancelled';
+          rec.pendingInteractions = [];
         } else if (res?.inputRequired) {
           rec.state = 'input-required';
-          rec.error = 'Waiting for human approval/input in dsh web UI';
+          rec.pendingInteractions = Array.isArray(res.pendingInteractions) ? res.pendingInteractions : [];
+          rec.error = summarizePendingInteractions(rec.pendingInteractions, res.interactionError);
         } else if (res?.error) {
           rec.state = 'error';
+          rec.pendingInteractions = [];
           rec.error = res.error;
         } else {
           rec.state = 'done';
+          rec.pendingInteractions = [];
+          rec.error = null;
         }
         await this._saveAgent(rec);
 
@@ -802,10 +874,85 @@ export class SubagentManager {
         this._activeTurns.delete(rec.agentId);
         rec.updatedAt = this.now();
         rec.state = activeFlag.cancelRequested ? 'cancelled' : 'error';
+        rec.pendingInteractions = [];
         rec.error = err?.message || String(err);
         await this._saveAgent(rec);
         this._events.emit('agent:done', { agentId: rec.agentId, state: rec.state });
       });
+  }
+
+  async _reconcileInputRequired(rec) {
+    if (!rec || rec.backend !== 'web' || rec.state !== 'input-required') return rec;
+    const client = this.backends.web;
+    if (!client || typeof client.getState !== 'function') return rec;
+
+    let st;
+    try {
+      st = await client.getState(rec.sessionId);
+    } catch {
+      return rec;
+    }
+
+    const stillPending = (Array.isArray(st?.pendingInput) && st.pendingInput.length > 0) || st?.state === 'input-required';
+    if (stillPending) {
+      if ((!rec.pendingInteractions || rec.pendingInteractions.length === 0) && typeof client.getPendingInteractions === 'function') {
+        try {
+          const refreshed = await client.getPendingInteractions(rec.sessionId, {
+            expectedKinds: st?.pendingInput,
+            includeContinued: false,
+          });
+          if (refreshed.length > 0) {
+            rec.pendingInteractions = refreshed;
+            rec.error = summarizePendingInteractions(refreshed);
+            rec.updatedAt = this.now();
+            await this._saveAgent(rec);
+          }
+        } catch {
+          /* ignore transient interaction inspection errors */
+        }
+      }
+      return rec;
+    }
+
+    if (st?.running || st?.state === 'running') {
+      if (typeof client.resumeTurn === 'function') {
+        this._resumeTurn(rec, client, this._resolveTurnTimeoutMs());
+        await this._saveAgent(rec);
+      }
+      return rec;
+    }
+
+    // Human already answered in Web UI and the turn completed
+    if (typeof client.getMessages === 'function') {
+      try {
+        const msgs = await client.getMessages(rec.sessionId, { limit: 20 });
+        if (Array.isArray(msgs)) {
+          const lastAsst = [...msgs].reverse().find((m) => m && (m.role === 'assistant' || !m.role) && typeof m.text === 'string' && m.text.trim());
+          if (lastAsst) rec.lastText = lastAsst.text;
+        }
+      } catch {
+        /* ignore message fetch error */
+      }
+    }
+    await this._syncNativeWorktree(rec);
+    rec.pendingInteractions = [];
+    rec.error = null;
+    rec.state = 'done';
+    rec.updatedAt = this.now();
+    const lastTurn = rec.turns.at(-1);
+    if (lastTurn && (!lastTurn.endedAt || lastTurn.reason === 'input-required')) {
+      lastTurn.endedAt = rec.updatedAt;
+      lastTurn.reason = 'completed';
+      lastTurn.finalText = rec.lastText;
+    }
+    await this._saveAgent(rec);
+
+    if (rec.queuedMessages.length > 0) {
+      const next = rec.queuedMessages.shift();
+      await this._saveAgent(rec);
+      this._startTurn(rec, client, next.message, next.message, next.timeoutMs);
+    }
+    return rec;
   }
 
   async batchInvoke({ tasks, mode = 'async', maxParallel = 6, waitMode = 'all', timeoutSeconds = 600, turnTimeoutSeconds } = {}) {
@@ -827,6 +974,106 @@ export class SubagentManager {
     return { agents };
   }
 
+  async respondInteraction({
+    agent,
+    answers,
+    answer,
+    decision,
+    action,
+    eventId,
+    callId,
+    kind,
+    reason,
+    wait = false,
+    timeoutSeconds = 600,
+    turnTimeoutSeconds,
+  } = {}) {
+    await this.init();
+    const rec = this._resolveAgent(agent);
+    if (rec.backend !== 'web') {
+      throw new Error('respond_interaction is only supported on the "web" backend');
+    }
+    const client = this.backends.web;
+    if (!client || typeof client.respondInteraction !== 'function') {
+      throw new Error('Web backend does not support respondInteraction');
+    }
+
+    const wasInputRequired = rec.state === 'input-required';
+    if (wasInputRequired) {
+      await this._reconcileInputRequired(rec);
+      if (rec.state !== 'input-required' && !callId) {
+        if (wait && rec.state === 'running') {
+          const waited = await this.wait({ agents: [rec.agentId], mode: 'all', timeoutSeconds });
+          return {
+            ok: false,
+            alreadyResolved: true,
+            ...(waited.done[0] || this._summarizeAgent(rec)),
+            timedOut: waited.timedOut,
+          };
+        }
+        return {
+          ok: false,
+          alreadyResolved: true,
+          ...this._summarizeAgent(rec),
+        };
+      }
+    }
+
+    const res = await client.respondInteraction(rec.sessionId, {
+      answers,
+      answer,
+      decision,
+      action,
+      eventId,
+      callId,
+      kind,
+      reason,
+    });
+
+    if (!res?.ok) {
+      if (rec.state === 'input-required') {
+        await this._reconcileInputRequired(rec);
+      }
+      return {
+        ...res,
+        agentId: rec.agentId,
+        name: rec.name,
+        state: rec.state,
+      };
+    }
+
+    rec.pendingInteractions = [];
+    rec.error = null;
+    this._resumeTurn(rec, client, this._resolveTurnTimeoutMs(turnTimeoutSeconds));
+    await this._saveAgent(rec);
+
+    if (wait) {
+      const waited = await this.wait({ agents: [rec.agentId], mode: 'all', timeoutSeconds });
+      return {
+        ok: true,
+        settled: true,
+        source: res.source,
+        kind: res.kind,
+        ...(res.eventId ? { eventId: res.eventId } : {}),
+        ...(res.callId ? { callId: res.callId } : {}),
+        ...(waited.done[0] || this._summarizeAgent(rec)),
+        timedOut: waited.timedOut,
+      };
+    }
+
+    return {
+      ok: true,
+      settled: true,
+      source: res.source,
+      kind: res.kind,
+      ...(res.eventId ? { eventId: res.eventId } : {}),
+      ...(res.callId ? { callId: res.callId } : {}),
+      agentId: rec.agentId,
+      name: rec.name,
+      state: rec.state,
+    };
+  }
+
   async sendMessage({ agent, message, interrupt = false, wait = false, timeoutSeconds = 600, turnTimeoutSeconds } = {}) {
     await this.init();
     if (!message || typeof message !== 'string') throw new Error('message is required');
@@ -834,6 +1081,47 @@ export class SubagentManager {
     const client = this.backends[rec.backend];
     if (!client) throw new Error(`Backend "${rec.backend}" is not configured`);
     const turnTimeoutMs = this._resolveTurnTimeoutMs(turnTimeoutSeconds);
+
+    if (rec.state === 'input-required') {
+      await this._reconcileInputRequired(rec);
+      if (rec.state === 'input-required') {
+        let interactions = Array.isArray(rec.pendingInteractions) ? rec.pendingInteractions : [];
+        if (typeof client.getPendingInteractions === 'function') {
+          try {
+            const fresh = await client.getPendingInteractions(rec.sessionId, { includeContinued: false });
+            if (fresh.length > 0) {
+              interactions = fresh;
+              rec.pendingInteractions = fresh;
+              await this._saveAgent(rec);
+            }
+          } catch {
+            /* fall back to cached pendingInteractions */
+          }
+        }
+        const single = interactions.length === 1 ? interactions[0] : null;
+        const q = single?.kind === 'question' && Array.isArray(single.questions) && single.questions.length === 1
+          ? single.questions[0]
+          : null;
+        const autoAnswerable = Boolean(q && !q.intent && !q.multiSelect);
+        if (autoAnswerable) {
+          const ans = await this.respondInteraction({
+            agent: rec.agentId,
+            answer: message,
+            eventId: single.eventId,
+            callId: single.callId,
+            wait,
+            timeoutSeconds,
+            turnTimeoutSeconds,
+          });
+          return { ...ans, answeredInteraction: true };
+        }
+        throw new Error(
+          `Subagent "${rec.name}" (${rec.agentId}) is paused on an interactive prompt that cannot be auto-answered via send_message `
+          + `(multi-question, multiSelect, approval, plan-review, or unavailable interaction details). `
+          + `Use respond_interaction instead. Pending interactions: ${JSON.stringify(interactions)}`,
+        );
+      }
+    }
 
     if (rec.state === 'running') {
       if (interrupt) {
@@ -886,6 +1174,7 @@ export class SubagentManager {
       ...(rec.usage ? { usage: rec.usage } : {}),
       toolCallCount: rec.toolCalls.length,
       turnCount: rec.turns.length,
+      ...(rec.pendingInteractions?.length ? { pendingInteractions: rec.pendingInteractions } : {}),
       ...(rec.error ? { error: rec.error } : {}),
     };
   }
@@ -897,6 +1186,15 @@ export class SubagentManager {
       : [...this._agents.values()].filter((a) => !a.archived && a.state === 'running').map((a) => a.agentId);
 
     const unique = [...new Set(targets)];
+    if (agents?.length) {
+      for (const id of unique) {
+        const rec = this._agents.get(id);
+        if (rec?.state === 'input-required') {
+          await this._reconcileInputRequired(rec);
+        }
+      }
+    }
+
     const isFinished = (id) => {
       const r = this._agents.get(id);
       return !r || TERMINAL_OR_READY.has(r.state);
@@ -978,6 +1276,7 @@ export class SubagentManager {
   async inspect(agent, { events = 30, messages = false } = {}) {
     await this.init();
     const rec = this._resolveAgent(agent);
+    await this._reconcileInputRequired(rec);
     await this._syncNativeWorktree(rec);
     let backendState = null;
     let backendMessages = null;

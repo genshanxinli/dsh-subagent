@@ -5,7 +5,7 @@ description: Run DeepSeek Harness (dsh) subagents from Antigravity via the dsh-s
 
 # dsh-subagent runbook
 
-Tools (server `dsh-subagent`): `dsh_status`, `dsh_connect`, `list_models`, `configure_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
+Tools (server `dsh-subagent`): `dsh_status`, `dsh_connect`, `list_models`, `configure_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `respond_interaction`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
 Every `agent` argument accepts an agentId or a unique name.
 
 ## 1. Connect
@@ -22,7 +22,7 @@ Every `agent` argument accepts an agentId or a unique name.
 - Mid-session: `manage_subagents {action:"set_model", agent, provider?, model?, reasoningEffort?}`. Headless applies it next turn. Side effect: on the web backend, selecting a model may also change the user's `dsh web` default selection; mention it if relevant.
 
 ## 3. Types
-- `list_types` shows built-ins: `general`, `explorer` (read-only research), `coder` (worktree), `reviewer` (read-only diff review), `debugger`, `tester`, `planner`, `fast` (cheap model) plus custom ones. All built-ins default to `permissionMode: "danger-full-access"` (full access without manual approval popups; override with `permissionMode` if needed).
+- `list_types` shows built-ins: `general`, `explorer` (read-only research), `coder` (worktree), `reviewer` (read-only diff review), `debugger`, `tester`, `planner`, `fast` (cheap model) plus custom ones. All built-ins default to `permissionMode: "danger-full-access"` (full access without manual approval popups; override with `permissionMode` if needed) and instruct agents to work autonomously unless genuinely blocked.
 - `define_type {name, description, systemPrompt, provider?, model?, reasoningEffort?, permissionMode?, isolation?:"none"|"worktree", readOnly?}`; persisted across sessions.
 
 ## 4. Dispatch
@@ -31,16 +31,22 @@ Every `agent` argument accepts an agentId or a unique name.
 - Prompts must be self-contained (goal, paths, constraints, output format). Give names for easy reference.
 - Always tell the user the `webUrl`.
 
-## 5. Steer and continue
-`send_message {agent, message, interrupt?}`:
-- idle/done agent → starts a new turn (multi-turn continuation, context kept);
-- running + `interrupt:true` → steer immediately (headless: abort+resume);
-- running + `interrupt:false` → queued for after the current turn.
+## 5. Steer, continue, and answer interactive prompts
+- `send_message {agent, message, interrupt?}`:
+  - idle/done agent → starts a new turn (multi-turn continuation, context kept);
+  - running + `interrupt:true` → steer immediately (headless: abort+resume);
+  - running + `interrupt:false` → queued for after the current turn;
+  - `input-required` + single plain `ask_user_question` → automatically answers that question and resumes tracking the original turn (fails fast with pending details on multi-question, `multiSelect`, `plan-review`, or `approval/request`).
+- `respond_interaction {agent, answers?, answer?, decision?, action?, eventId?, callId?, kind?, reason?, wait?}`:
+  - When a `dsh web` session pauses on `input-required` (or has a timed `continued` question), `wait_subagents` / `wait-cli.mjs` / `inspect_subagent` surface `pendingInteractions` with exact `questions`, `options`, `intent`, or `approval/request` details (`toolName`, `reason`).
+  - Routine technical/in-scope `ask_user_question`: answer directly via `respond_interaction` (e.g. `answer: "Option A"` or `answers: [{ id, selected, custom? }]`) to settle the tool call and resume the original turn seamlessly (`wait` defaults to `false`).
+  - **Safety boundary**: for `approval/request` (permission escalations), `plan-review`, destructive choices, or ambiguous product decisions, ask the human user first (or share `webUrl` for Web UI confirmation) before calling `respond_interaction` with `decision` / `answers`.
+  - If the human already confirmed in `dsh web` UI, calling `inspect_subagent` / `wait_subagents` / `respond_interaction` automatically reconciles state back to `running` or `done`.
 
 ## 6. Wait and observe
-- **Event-driven background waiter (recommended in Antigravity)**: `node ~/.gemini/config/plugins/dsh-subagent/src/wait-cli.mjs --agent <id|name,...> [--session <id,...>] [--mode all|any]` — run via background `run_command` (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 900`) and end your turn. It subscribes to `dsh web`'s `session/wait` long-poll (or `fs.watch` on headless) with 0 polling and exits immediately on completion, triggering Antigravity's reactive wakeup with 0 idle tokens and no 180s MCP timeout.
+- **Event-driven background waiter (recommended in Antigravity)**: `node ~/.gemini/config/plugins/dsh-subagent/src/wait-cli.mjs --agent <id|name,...> [--session <id,...>] [--mode all|any]` — run via background `run_command` (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 900`) and end your turn. It subscribes to `dsh web`'s `session/wait` long-poll (or `fs.watch` on headless) with 0 polling and exits immediately on completion (including surfacing `pendingInteractions` on `input-required`), triggering Antigravity's reactive wakeup with 0 idle tokens and no 180s MCP timeout.
 - `wait_subagents {agents?, mode?:"any"|"all", timeoutSeconds?=600}` → `{done:[results], pending:[ids], timedOut}`. Event-driven MCP tool, best for short tasks (`timeoutSeconds: 120`–`150` in Antigravity). Never tight-loop it.
-- `inspect_subagent {agent, events?:n, messages?:bool}` for a one-off look (state, last text, tool calls, tokens, model, `webUrl`). Never loop it.
+- `inspect_subagent {agent, events?:n, messages?:bool}` for a one-off look (state, last text, `pendingInteractions`, tool calls, tokens, model, `webUrl`). Never loop it.
 - `manage_subagents` actions: `list`, `status`, `inspect`, `cancel`, `kill`, `kill_all`, `set_model`, `archive`, `cleanup`.
 
 ## 7. Safe parallel coding (git worktrees)
@@ -56,7 +62,8 @@ Every `agent` argument accepts an agentId or a unique name.
 |---|---|
 | `dsh_status` web not ok / 401 / 403 | `dsh web` unauthenticated: ask user for launch URL → `dsh_connect`. Else headless fallback is used. |
 | Both backends not ok | Check `dsh` on PATH / `DSH_BIN`; ask user to start `dsh web`. |
-| Agent state `input-required` / stuck awaiting approval | Ask user to approve in Web UI, or `send_message`/`cancel`; set `permissionMode` in the type. |
+| Agent state `input-required` / `pendingInteractions` | Inspect `pendingInteractions`: answer routine in-scope `ask_user_question` via `respond_interaction` (or `send_message` for a single plain question), or ask the human / share `webUrl` for `approval`, `plan-review`, or product ambiguity. |
+| `gateway/interactions-forbidden` on `$events` | Stored auth cookie used `interactions=none`: ask user for `dsh web` launch URL and re-run `dsh_connect` (obtains a v1 browser cookie). |
 | Worktree create fails: not a git repo | Falls back to shared cwd; run writers serially or `git init` with user consent. |
 | Agent `error` after restart | Running agents with a dead backend become `error`; re-`invoke` or `send_message` to resume. |
 | Unexpected model in the Web UI | `set_model`/`selectModel` may alter the web default; re-select there. |

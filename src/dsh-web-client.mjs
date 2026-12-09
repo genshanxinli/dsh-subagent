@@ -12,6 +12,96 @@ import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { connectWebSocket } from './ws-client.mjs';
+
+function describeQuestions(questions) {
+  return questions.map((q) => {
+    const opts = Array.isArray(q.options) && q.options.length
+      ? ` [options: ${q.options.map((o) => JSON.stringify(o.label)).join(', ')}]`
+      : '';
+    return `${JSON.stringify(q.id)} (${q.question})${opts}`;
+  }).join('; ');
+}
+
+export function buildQuestionAnswerBatch(questions, { answers, answer } = {}) {
+  if (!Array.isArray(questions) || questions.length === 0) {
+    throw new Error('Cannot build answer batch: no questions found on pending interaction');
+  }
+
+  if (Array.isArray(answers)) {
+    const byId = new Map();
+    for (const item of answers) {
+      if (!item || typeof item !== 'object' || typeof item.id !== 'string' || !item.id) {
+        throw new Error(`Each answer item must include a non-empty string "id". Expected questions: ${describeQuestions(questions)}`);
+      }
+      if (byId.has(item.id)) {
+        throw new Error(`Duplicate answer for question id "${item.id}"`);
+      }
+      byId.set(item.id, item);
+    }
+
+    const expectedIds = new Set(questions.map((q) => q.id));
+    for (const id of byId.keys()) {
+      if (!expectedIds.has(id)) {
+        throw new Error(`Unknown question id "${id}". Expected questions: ${describeQuestions(questions)}`);
+      }
+    }
+
+    const out = [];
+    for (const q of questions) {
+      const raw = byId.get(q.id);
+      if (!raw) {
+        throw new Error(`Missing answer for question id "${q.id}". Expected questions: ${describeQuestions(questions)}`);
+      }
+      let selected = Array.isArray(raw.selected) ? raw.selected.map(String) : [];
+      const custom = raw.custom !== undefined && raw.custom !== '' ? String(raw.custom) : undefined;
+      if (q.intent?.kind === 'approval') {
+        if (custom !== undefined || selected.length !== 1) {
+          const valid = (q.options || []).map((o) => JSON.stringify(o.label)).join(', ');
+          throw new Error(`Approval question "${q.id}" requires exactly one selected option (no custom text). Valid options: ${valid}`);
+        }
+        if (Array.isArray(q.options) && q.options.length > 0 && !q.options.some((o) => o.label === selected[0])) {
+          const valid = q.options.map((o) => JSON.stringify(o.label)).join(', ');
+          throw new Error(`Invalid option "${selected[0]}" for approval question "${q.id}". Valid options: ${valid}`);
+        }
+      } else if (!q.multiSelect && custom !== undefined) {
+        selected = [];
+      }
+      out.push({
+        id: q.id,
+        selected,
+        ...(custom !== undefined ? { custom } : {}),
+      });
+    }
+    return out;
+  }
+
+  if (typeof answer === 'string' && questions.length === 1) {
+    const q = questions[0];
+    const trimmed = answer.trim();
+    const opts = Array.isArray(q.options) ? q.options : [];
+    const exact = opts.find((o) => o.label === answer || o.label === trimmed)
+      || opts.find((o) => String(o.label).toLowerCase() === trimmed.toLowerCase());
+    if (exact) {
+      return [{ id: q.id, selected: [exact.label] }];
+    }
+    if (q.intent?.kind === 'approval') {
+      const valid = opts.map((o) => JSON.stringify(o.label)).join(', ');
+      throw new Error(`Approval question "${q.id}" does not allow free-text answers. Choose one of: ${valid}`);
+    }
+    return [{ id: q.id, selected: [], custom: answer }];
+  }
+
+  throw new Error(`Structured "answers" array covering each question id is required. Pending questions: ${describeQuestions(questions)}`);
+}
+
+export function normalizeApprovalDecision(decision, action) {
+  const raw = String(decision ?? action ?? '').trim().toLowerCase();
+  if (raw === 'approve' || raw === 'allowed-once') return 'allowed-once';
+  if (raw === 'reject' || raw === 'rejected') return 'rejected';
+  if (raw === 'cancel' || raw === 'cancelled') return 'cancelled';
+  throw new Error(`Invalid approval decision "${decision ?? action ?? ''}". Expected approve|allowed-once, reject|rejected, or cancel|cancelled.`);
+}
 
 export class DshRpcError extends Error {
   constructor(message, { code = 'rpc/error', details = {}, status } = {}) {
@@ -135,6 +225,7 @@ export class DshWebClient {
     cookie = process.env.DSH_WEB_COOKIE,
     authFile,
     fetchImpl = globalThis.fetch,
+    wsConnectImpl = connectWebSocket,
   } = {}) {
     this.baseUrl = trimSlash(baseUrl);
     this.launchUrl = launchUrl || undefined;
@@ -142,6 +233,7 @@ export class DshWebClient {
     this.cookie = cookie || undefined;
     this.explicitCookie = Boolean(cookie);
     this.fetch = fetchImpl;
+    this.wsConnect = wsConnectImpl;
     this.authFile = authFile || path.join(process.env.DSH_SUBAGENT_HOME || path.join(os.homedir(), '.dsh-subagent'), 'auth.json');
     this._savedLoaded = false;
     this._autoExchanged = false;
@@ -501,6 +593,549 @@ export class DshWebClient {
     }
   }
 
+  // ---------- interactions ($events waterfall & continued) ----------
+  _wsUrl(pathname = '/api/remote.mux') {
+    const p = pathname.startsWith('/') ? pathname : `/${pathname}`;
+    const base = this.baseUrl.replace(/^http(?=:)/i, 'ws');
+    return `${base}${p}`;
+  }
+
+  _normalizeWaterfallFrame(frame) {
+    if (!frame || frame.type !== 'waterfall') return null;
+    if (frame.event === 'user-questions/request') {
+      const req = frame.request || {};
+      const wait = req.wait || {};
+      return {
+        kind: 'question',
+        source: 'waterfall',
+        event: frame.event,
+        eventId: frame.eventId,
+        sessionId: frame.agentId,
+        ...(wait.callId ? { callId: wait.callId } : {}),
+        timed: Boolean(wait.timed),
+        questions: Array.isArray(req.questions) ? req.questions : [],
+      };
+    }
+    if (frame.event === 'approval/request') {
+      const req = frame.request || {};
+      return {
+        kind: 'approval',
+        source: 'waterfall',
+        event: frame.event,
+        eventId: frame.eventId,
+        sessionId: frame.agentId,
+        toolName: req.toolName,
+        ...(req.callId ? { callId: req.callId } : {}),
+        ...(req.reason ? { reason: req.reason } : {}),
+        ...(req.displayReason ? { displayReason: req.displayReason } : {}),
+      };
+    }
+    return null;
+  }
+
+  async _openRemoteEvents({ onFrame, onError, signal, timeoutMs = 10000 } = {}) {
+    await this._ensureAuth();
+    let ws;
+    try {
+      ws = await this.wsConnect(this._wsUrl('/api/remote.mux'), {
+        headers: this.cookie ? { cookie: this.cookie } : {},
+        signal,
+        timeoutMs,
+      });
+    } catch (e) {
+      if (e?.status === 401 || e?.status === 403) {
+        throw new DshAuthError(`dsh web rejected /api/remote.mux (HTTP ${e.status}): not authenticated — provide the launch URL via dsh_connect`, { status: e.status });
+      }
+      throw e;
+    }
+
+    const streamId = randomUUID();
+    const frames = [];
+    let closed = false;
+    let ready = false;
+    let clientId = null;
+    let listener = typeof onFrame === 'function' ? onFrame : null;
+    let errListener = typeof onError === 'function' ? onError : null;
+
+    let resolveReady, rejectReady;
+    const readyPromise = new Promise((res, rej) => {
+      resolveReady = res;
+      rejectReady = rej;
+    });
+
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      if (ws.readyState === 1) {
+        try {
+          ws.send(JSON.stringify({ type: 'cancel', streamId }));
+        } catch {
+          /* ignore send failure while closing */
+        }
+      }
+      try {
+        ws.close(1000, 'done');
+      } catch {
+        /* ignore close failure */
+      }
+    };
+
+    const readyTimer = timeoutMs > 0
+      ? setTimeout(() => {
+          const err = new DshRpcError(`$events stream ready timed out after ${timeoutMs}ms`, { code: 'transport/timeout' });
+          close();
+          rejectReady(err);
+        }, timeoutMs)
+      : null;
+    readyTimer?.unref?.();
+
+    const failStream = (err) => {
+      if (readyTimer) clearTimeout(readyTimer);
+      if (!ready) rejectReady(err);
+      else errListener?.(err);
+    };
+
+    ws.on('message', (raw) => {
+      if (typeof raw !== 'string') return;
+      let msg;
+      try {
+        msg = JSON.parse(raw);
+      } catch {
+        return;
+      }
+      if (!msg || msg.streamId !== streamId) return;
+
+      if (msg.type === 'item') {
+        const val = msg.value;
+        if (!val || typeof val !== 'object') return;
+        if (val.type === 'ready') {
+          if (readyTimer) clearTimeout(readyTimer);
+          ready = true;
+          clientId = val.clientId;
+          resolveReady({ clientId, host: val.host });
+          return;
+        }
+        if (val.type === 'waterfall') {
+          frames.push(val);
+          listener?.('waterfall', val);
+          return;
+        }
+        if (val.type === 'cancel') {
+          for (let i = frames.length - 1; i >= 0; i--) {
+            if (frames[i].eventId === val.eventId) frames.splice(i, 1);
+          }
+          listener?.('cancel', val);
+        }
+        return;
+      }
+
+      if (msg.type === 'error') {
+        const e = msg.error || {};
+        const err = e.code === 'gateway/interactions-forbidden'
+          ? new DshRpcError(
+              'dsh web rejected $events (gateway/interactions-forbidden): current auth cookie has interactions=none. Re-authenticate via dsh_connect with the launch URL (GET /?token=...) to obtain a v1 cookie that supports answering interactions.',
+              { code: e.code, details: e.details || {} },
+            )
+          : new DshRpcError(e.message || '$events stream failed', { code: e.code || 'gateway/error', details: e.details || {} });
+        failStream(err);
+        return;
+      }
+
+      if (msg.type === 'end') {
+        if (!ready) {
+          failStream(new DshRpcError('$events stream ended before ready', { code: 'transport/closed' }));
+        }
+      }
+    });
+
+    ws.on('error', (err) => {
+      failStream(err);
+    });
+
+    ws.on('close', () => {
+      if (!closed && !ready) {
+        failStream(new DshRpcError('$events stream closed before ready', { code: 'transport/closed' }));
+      }
+      closed = true;
+    });
+
+    try {
+      ws.send(JSON.stringify({ type: 'open', streamId, endpoint: '$events', payload: { args: {} } }));
+      await readyPromise;
+    } catch (e) {
+      close();
+      throw e;
+    }
+
+    return {
+      clientId,
+      streamId,
+      frames,
+      setListener(fn, onErr) {
+        listener = fn || null;
+        errListener = onErr || null;
+      },
+      close,
+    };
+  }
+
+  async _getContinuedQuestions(sessionId) {
+    try {
+      const proj = await this.rpc('session', 'projections', { request: { sessionId } });
+      const active = proj?.values?.userQuestions?.active;
+      if (!Array.isArray(active)) return [];
+      return active
+        .filter((q) => q && q.state === 'continued')
+        .map((q) => ({
+          kind: 'question',
+          source: 'continued',
+          event: 'user-questions/continued',
+          callId: q.callId,
+          timed: true,
+          sessionId,
+          questions: Array.isArray(q.questions) ? q.questions : [],
+        }));
+    } catch (e) {
+      if (e instanceof DshAuthError) throw e;
+      const code = e?.code || '';
+      if (
+        code === 'gateway/not-found'
+        || code === 'gateway/method-not-found'
+        || code === 'session/not-found'
+        || e?.status === 404
+      ) {
+        return [];
+      }
+      return [];
+    }
+  }
+
+  async getPendingInteractions(sessionId, { expectedKinds, settleMs = 60, drainMs = 25, timeoutMs = 1500, includeContinued = true } = {}) {
+    await this._ensureAuth();
+    const skipWs = Array.isArray(expectedKinds) && expectedKinds.length === 0;
+    const byEventId = new Map();
+
+    if (!skipWs) {
+      const expected = Array.isArray(expectedKinds)
+        ? expectedKinds.filter((k) => k === 'question' || k === 'approval')
+        : [];
+      const seenKinds = new Set();
+
+      let settleTimer = null;
+      let maxTimer = null;
+      let resolveDone;
+      let rejectDone;
+      const donePromise = new Promise((res, rej) => {
+        resolveDone = res;
+        rejectDone = rej;
+      });
+
+      const finish = () => {
+        if (settleTimer) clearTimeout(settleTimer);
+        if (maxTimer) clearTimeout(maxTimer);
+        resolveDone();
+      };
+
+      const scheduleSettle = () => {
+        if (settleTimer) clearTimeout(settleTimer);
+        const allSeen = expected.length > 0 && expected.every((k) => seenKinds.has(k));
+        const waitMs = allSeen ? drainMs : settleMs;
+        settleTimer = setTimeout(finish, Math.max(0, waitMs));
+        settleTimer.unref?.();
+      };
+
+      const handleFrame = (kind, frame) => {
+        if (kind === 'cancel') {
+          byEventId.delete(frame.eventId);
+          return;
+        }
+        if (kind === 'waterfall' && frame.agentId === sessionId) {
+          const norm = this._normalizeWaterfallFrame(frame);
+          if (norm) {
+            byEventId.set(norm.eventId, norm);
+            seenKinds.add(norm.kind);
+          }
+          scheduleSettle();
+        }
+      };
+
+      const stream = await this._openRemoteEvents({
+        timeoutMs,
+        onFrame: handleFrame,
+        onError: (err) => {
+          if (settleTimer) clearTimeout(settleTimer);
+          if (maxTimer) clearTimeout(maxTimer);
+          rejectDone(err);
+        },
+      });
+
+      try {
+        for (const f of stream.frames) handleFrame('waterfall', f);
+        maxTimer = setTimeout(finish, Math.max(10, timeoutMs));
+        maxTimer.unref?.();
+        scheduleSettle();
+        await donePromise;
+      } finally {
+        stream.close();
+      }
+    }
+
+    const out = [...byEventId.values()];
+    if (includeContinued) {
+      const continued = await this._getContinuedQuestions(sessionId);
+      const seenCallIds = new Set(out.map((i) => i.callId).filter(Boolean));
+      for (const item of continued) {
+        if (!item.callId || !seenCallIds.has(item.callId)) {
+          out.push(item);
+        }
+      }
+    }
+    return out;
+  }
+
+  async respondInteraction(sessionId, { answers, answer, decision, action, eventId, callId, kind, reason, settleMs = 60, timeoutMs = 5000 } = {}) {
+    await this._ensureAuth();
+
+    const effectiveKind = kind || (
+      (answers || answer !== undefined) && !decision
+        ? 'question'
+        : (decision && !answers && answer === undefined ? 'approval' : undefined)
+    );
+
+    const matchesTarget = (item) => {
+      if (!item || item.sessionId !== sessionId) return false;
+      if (eventId && item.eventId !== eventId) return false;
+      if (callId && item.callId !== callId) return false;
+      if (effectiveKind && item.kind !== effectiveKind) return false;
+      return true;
+    };
+
+    const byEventId = new Map();
+    let resolveMatch;
+    let rejectMatch;
+    let settled = false;
+    let settleTimer = null;
+
+    const matchPromise = new Promise((res, rej) => {
+      resolveMatch = res;
+      rejectMatch = rej;
+    });
+
+    const finishMatch = (val) => {
+      if (settled) return;
+      settled = true;
+      if (settleTimer) clearTimeout(settleTimer);
+      resolveMatch(val);
+    };
+
+    const handleFrame = (frameKind, frame) => {
+      if (settled) return;
+      if (frameKind === 'cancel') {
+        byEventId.delete(frame.eventId);
+        return;
+      }
+      if (frameKind === 'waterfall' && frame.agentId === sessionId) {
+        const norm = this._normalizeWaterfallFrame(frame);
+        if (norm) {
+          byEventId.set(norm.eventId, norm);
+          if (matchesTarget(norm)) {
+            finishMatch(norm);
+          }
+        }
+      }
+    };
+
+    const stream = await this._openRemoteEvents({
+      timeoutMs,
+      onFrame: handleFrame,
+      onError: (err) => {
+        if (settled) return;
+        settled = true;
+        if (settleTimer) clearTimeout(settleTimer);
+        rejectMatch(err);
+      },
+    });
+
+    let match = null;
+    try {
+      for (const f of stream.frames) {
+        if (settled) break;
+        handleFrame('waterfall', f);
+      }
+      if (!settled) {
+        settleTimer = setTimeout(() => finishMatch(null), Math.max(10, settleMs));
+        settleTimer.unref?.();
+      }
+      match = await matchPromise;
+
+      if (match) {
+        let outcome;
+        if (match.kind === 'question') {
+          if (action === 'cancel' || action === 'reject') {
+            outcome = {
+              kind: 'rejected',
+              error: {
+                name: 'UserQuestionError',
+                code: 'ASK_ABORTED',
+                message: reason || 'ask_user_question was cancelled by orchestrator',
+              },
+            };
+          } else {
+            const batch = buildQuestionAnswerBatch(match.questions, { answers, answer });
+            outcome = { kind: 'result', value: { answers: batch } };
+          }
+        } else if (match.kind === 'approval') {
+          const approvalOutcome = normalizeApprovalDecision(decision, action);
+          outcome = { kind: 'result', value: approvalOutcome };
+        } else {
+          throw new Error(`Unsupported pending interaction kind "${match.kind}"`);
+        }
+
+        // Keep the $events stream open until $events/result returns.
+        await this.rpc('$events', 'result', {
+          clientId: stream.clientId,
+          eventId: match.eventId,
+          outcome,
+        });
+
+        return {
+          ok: true,
+          settled: true,
+          source: 'waterfall',
+          kind: match.kind,
+          eventId: match.eventId,
+          ...(match.callId ? { callId: match.callId } : {}),
+          outcome,
+        };
+      }
+    } finally {
+      if (settleTimer) clearTimeout(settleTimer);
+      stream.close();
+    }
+
+    if (kind !== 'approval' && !eventId) {
+      const continued = await this._getContinuedQuestions(sessionId);
+      const filtered = callId ? continued.filter((q) => q.callId === callId) : continued;
+      if (filtered.length > 1) {
+        throw new Error(`Multiple continued questions are pending (${filtered.map((q) => q.callId).join(', ')}); pass callId to choose one.`);
+      }
+      if (filtered.length === 1) {
+        const target = filtered[0];
+        if (action === 'cancel' || action === 'reject') {
+          throw new Error(`Continued timed question "${target.callId}" cannot be cancelled via RPC; provide an answer instead.`);
+        }
+        const batch = buildQuestionAnswerBatch(target.questions, { answers, answer });
+        const accepted = await this.rpc('userQuestions', 'answer', {
+          agentId: sessionId,
+          callId: target.callId,
+          answer: { answers: batch },
+        });
+        return {
+          ok: Boolean(accepted),
+          settled: Boolean(accepted),
+          source: 'continued',
+          kind: 'question',
+          callId: target.callId,
+          answers: batch,
+          ...(!accepted ? { alreadyResolved: true } : {}),
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      alreadyResolved: true,
+      error: 'No matching pending interaction found (it may have already been answered or cancelled in dsh web UI)',
+    };
+  }
+
+  async _waitForTurn(sessionId, { baseline, turnId = null, onEvent, timeoutMs = 0, pollMs = 25000, graceMs = 20000, emitQueued = true } = {}) {
+    const emit = (ev) => { try { onEvent?.(ev); } catch { /* listener errors never break the loop */ } };
+    const hasTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
+    const deadline = hasTimeout ? Date.now() + timeoutMs : Infinity;
+
+    let lastSeq = baseline;
+    this._cache.set(sessionId, { lastSeq });
+    let usage;
+    let finalText = '';
+    let reason;
+    let sawTurnEnd = false;
+    let idleSince;
+    if (emitQueued) emit({ type: 'status', state: 'queued', turnId });
+    try {
+      for (;;) {
+        const remaining = hasTimeout ? deadline - Date.now() : pollMs;
+        if (hasTimeout && remaining <= 0) {
+          await this.abort(sessionId).catch(() => {});
+          emit({ type: 'error', message: 'timeout' });
+          return { finalText, usage, reason: 'timeout', error: 'timeout', lastSeq };
+        }
+        const w = await this.rpc('session', 'wait', {
+          request: { sessionId, timeoutMs: hasTimeout ? Math.max(1, Math.min(pollMs, remaining)) : pollMs },
+        });
+        const events = (await this._page(sessionId)).filter((e) => e.seq > lastSeq);
+        for (const ev of events) {
+          lastSeq = Math.max(lastSeq, ev.seq);
+          this._cache.set(sessionId, { lastSeq });
+          for (const n of normalizeWireEvent(ev)) {
+            if (n.type === 'text') finalText = n.delta; // last assistant text block of the turn
+            if (n.type === 'usage') usage = sumUsage(usage, n.usage);
+            emit(n);
+          }
+          if (ev.type === 'turn/end') { sawTurnEnd = true; reason = ev.data?.reason ?? 'completed'; }
+        }
+        if (sawTurnEnd) {
+          emit({ type: 'turn_end', finalText, reason, usage });
+          return { finalText, usage, reason, lastSeq };
+        }
+        if (w.reason === 'input-required') {
+          const pendingInput = w.state?.pendingInput || [];
+          let pendingInteractions = [];
+          let interactionError;
+          try {
+            pendingInteractions = await this.getPendingInteractions(sessionId, {
+              expectedKinds: pendingInput,
+              includeContinued: false,
+            });
+          } catch (e) {
+            interactionError = e?.message || String(e);
+          }
+          emit({
+            type: 'status',
+            state: 'input-required',
+            pendingInput,
+            pendingInteractions,
+            ...(interactionError ? { interactionError } : {}),
+          });
+          return {
+            finalText,
+            usage,
+            reason: 'input-required',
+            inputRequired: true,
+            pendingInput,
+            pendingInteractions,
+            lastSeq,
+            ...(interactionError ? { interactionError } : {}),
+          };
+        }
+        if (w.reason === 'idle') {
+          // Idle before this prompt's turn ended: the turn may not have started yet. Grace period.
+          idleSince ??= Date.now();
+          if (Date.now() - idleSince > graceMs) {
+            emit({ type: 'turn_end', finalText, reason: 'unknown', usage });
+            return { finalText, usage, reason: 'unknown', lastSeq };
+          }
+          await sleep(150);
+        } else {
+          idleSince = undefined;
+        }
+      }
+    } catch (e) {
+      emit({ type: 'error', message: e?.message || String(e) });
+      return { finalText, usage, reason: 'error', error: e?.message || String(e), lastSeq };
+    }
+  }
+
   /**
    * Submit a prompt (queue mode) and drive a session/wait long-poll loop.
    * Returns {turnId, done}; `done` resolves to {finalText, usage, reason, inputRequired?, error?}.
@@ -508,70 +1143,31 @@ export class DshWebClient {
    */
   async sendPrompt(sessionId, text, { onEvent, timeoutMs = 0, pollMs = 25000, graceMs = 20000 } = {}) {
     await this._ensureAuth();
-    const emit = (ev) => { try { onEvent?.(ev); } catch { /* listener errors never break the loop */ } };
     const state0 = await this.rpc('session', 'state', { request: { sessionId } });
     const baseline = state0.cursor ?? -1;
     const accepted = await this._prompt(sessionId, text, 'queue');
     const turnId = accepted.requestId;
-    const hasTimeout = typeof timeoutMs === 'number' && Number.isFinite(timeoutMs) && timeoutMs > 0;
-    const deadline = hasTimeout ? Date.now() + timeoutMs : Infinity;
-
-    const done = (async () => {
-      let lastSeq = baseline;
-      let usage;
-      let finalText = '';
-      let reason;
-      let sawTurnEnd = false;
-      let idleSince;
-      emit({ type: 'status', state: 'queued', turnId });
-      try {
-        for (;;) {
-          const remaining = hasTimeout ? deadline - Date.now() : pollMs;
-          if (hasTimeout && remaining <= 0) {
-            await this.abort(sessionId).catch(() => {});
-            emit({ type: 'error', message: 'timeout' });
-            return { finalText, usage, reason: 'timeout', error: 'timeout' };
-          }
-          const w = await this.rpc('session', 'wait', {
-            request: { sessionId, timeoutMs: hasTimeout ? Math.max(1, Math.min(pollMs, remaining)) : pollMs },
-          });
-          const events = (await this._page(sessionId)).filter((e) => e.seq > lastSeq);
-          for (const ev of events) {
-            lastSeq = Math.max(lastSeq, ev.seq);
-            for (const n of normalizeWireEvent(ev)) {
-              if (n.type === 'text') finalText = n.delta; // last assistant text block of the turn
-              if (n.type === 'usage') usage = sumUsage(usage, n.usage);
-              emit(n);
-            }
-            if (ev.type === 'turn/end') { sawTurnEnd = true; reason = ev.data?.reason ?? 'completed'; }
-          }
-          if (sawTurnEnd) {
-            emit({ type: 'turn_end', finalText, reason, usage });
-            return { finalText, usage, reason };
-          }
-          if (w.reason === 'input-required') {
-            emit({ type: 'status', state: 'input-required', pendingInput: w.state?.pendingInput });
-            return { finalText, usage, reason: 'input-required', inputRequired: true };
-          }
-          if (w.reason === 'idle') {
-            // Idle before this prompt's turn ended: the turn may not have started yet. Grace period.
-            idleSince ??= Date.now();
-            if (Date.now() - idleSince > graceMs) {
-              emit({ type: 'turn_end', finalText, reason: 'unknown', usage });
-              return { finalText, usage, reason: 'unknown' };
-            }
-            await sleep(150);
-          } else {
-            idleSince = undefined;
-          }
-        }
-      } catch (e) {
-        emit({ type: 'error', message: e?.message || String(e) });
-        return { finalText, usage, reason: 'error', error: e?.message || String(e) };
-      }
-    })();
-
+    const done = this._waitForTurn(sessionId, { baseline, turnId, onEvent, timeoutMs, pollMs, graceMs, emitQueued: true });
     return { turnId, done };
+  }
+
+  /**
+   * Resume tracking an existing turn on a session (e.g. after responding to a pending interaction).
+   */
+  async resumeTurn(sessionId, { baselineSeq, onEvent, timeoutMs = 0, pollMs = 25000, graceMs = 20000 } = {}) {
+    await this._ensureAuth();
+    let baseline = baselineSeq;
+    if (baseline === undefined || baseline === null) {
+      const cached = this._cache.get(sessionId)?.lastSeq;
+      if (typeof cached === 'number') {
+        baseline = cached;
+      } else {
+        const state0 = await this.rpc('session', 'state', { request: { sessionId } });
+        baseline = state0.cursor ?? -1;
+      }
+    }
+    const done = this._waitForTurn(sessionId, { baseline, turnId: null, onEvent, timeoutMs, pollMs, graceMs, emitQueued: false });
+    return { turnId: null, done };
   }
 }
 

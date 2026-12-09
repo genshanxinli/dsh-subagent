@@ -9,7 +9,10 @@ export const DEFAULT_MODEL = 'opendesign/deepseek-v4.1-flash';
 
 export const DEFAULT_PERMISSION_MODE = 'danger-full-access';
 
-export const BUILTIN_PRESETS = [
+export const AUTONOMOUS_SUBAGENT_GUIDANCE =
+  'Work autonomously: avoid calling ask_user_question for routine implementation or confirmation decisions—choose sensible defaults, proceed, and note your assumptions in your final summary; only ask if genuinely blocked by ambiguous requirements or missing critical information.';
+
+const BASE_BUILTIN_PRESETS = [
   {
     name: 'general',
     description: 'Balanced general-purpose subagent for research, analysis, or implementation.',
@@ -94,5 +97,10 @@ export const BUILTIN_PRESETS = [
     builtIn: true,
   },
 ];
+
+export const BUILTIN_PRESETS = BASE_BUILTIN_PRESETS.map((p) => ({
+  ...p,
+  systemPrompt: `${p.systemPrompt} ${AUTONOMOUS_SUBAGENT_GUIDANCE}`,
+}));
 
 export const BUILTIN_PRESET_MAP = new Map(BUILTIN_PRESETS.map((p) => [p.name, p]));

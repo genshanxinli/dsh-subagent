@@ -409,3 +409,265 @@ test('native dsh web worktree: uses forgePanel/requestWorktree, captures created
   assert.ok(b.warnings.some((w) => w.includes('fell back to local git worktree')));
   await mgr.manage({ action: 'kill', agent: b.agentId, cleanup: true });
 });
+
+test('input-required: respondInteraction (wait false/true) resumes turn and flushes queued messages', async () => {
+  const sessionState = new Map();
+  const baseWeb = makeMockBackend('web', { delayMs: 10 });
+  const web = {
+    ...baseWeb,
+    async createSession(opts) {
+      const res = await baseWeb.createSession(opts);
+      sessionState.set(res.sessionId, { running: false, pending: [], interactions: [], answered: null, messages: [] });
+      return res;
+    },
+    sendPrompt(sessionId) {
+      const st = sessionState.get(sessionId);
+      const interaction = {
+        kind: 'question',
+        source: 'waterfall',
+        eventId: 'ev-1',
+        sessionId,
+        questions: [{ id: 'lang', question: 'Language?', options: [{ label: 'TS' }, { label: 'JS' }] }],
+      };
+      st.pending = ['question'];
+      st.interactions = [interaction];
+      const done = Promise.resolve({
+        finalText: '',
+        reason: 'input-required',
+        inputRequired: true,
+        pendingInput: ['question'],
+        pendingInteractions: [interaction],
+        lastSeq: 3,
+      });
+      return Promise.resolve({ turnId: 't-1', done });
+    },
+    async getPendingInteractions(sessionId) {
+      return sessionState.get(sessionId)?.interactions || [];
+    },
+    async respondInteraction(sessionId, payload) {
+      const st = sessionState.get(sessionId);
+      if (!st?.interactions.length) return { ok: false, alreadyResolved: true };
+      st.answered = payload;
+      st.pending = [];
+      st.interactions = [];
+      st.running = true;
+      return { ok: true, settled: true, source: 'waterfall', kind: 'question', eventId: 'ev-1' };
+    },
+    resumeTurn(sessionId, { onEvent }) {
+      const st = sessionState.get(sessionId);
+      const done = new Promise((resolve) => {
+        setTimeout(() => {
+          st.running = false;
+          const text = `continued-with:${st.answered?.answer || JSON.stringify(st.answered?.answers)}`;
+          st.messages.push({ role: 'assistant', text });
+          onEvent?.({ type: 'text', delta: text, seq: 5 });
+          onEvent?.({ type: 'turn_end', finalText: text, reason: 'completed', seq: 6 });
+          resolve({ finalText: text, reason: 'completed', lastSeq: 6 });
+        }, 25);
+      });
+      return Promise.resolve({ turnId: null, done });
+    },
+    async getState(sessionId) {
+      const st = sessionState.get(sessionId);
+      return {
+        state: st.pending.length ? 'input-required' : st.running ? 'running' : 'idle',
+        running: st.running,
+        pendingInput: st.pending,
+      };
+    },
+    async getMessages(sessionId) {
+      return sessionState.get(sessionId)?.messages || [];
+    },
+  };
+
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+  const a = await mgr.invoke({ prompt: 'init', name: 'ask-agent', mode: 'sync' });
+  assert.equal(a.state, 'input-required');
+  assert.equal(a.pendingInteractions.length, 1);
+
+  // Queue a follow-up via normal sendMessage ONLY after answering (wait=false)
+  const resp = await mgr.respondInteraction({ agent: 'ask-agent', answer: 'TS', wait: false });
+  assert.equal(resp.ok, true);
+  assert.equal(resp.state, 'running');
+
+  // While running, queue a second message; once resumed turn finishes, queued message runs!
+  web.sendPrompt = (sessionId, text) => {
+    const st = sessionState.get(sessionId);
+    st.messages.push({ role: 'assistant', text: `followup:${text}` });
+    return Promise.resolve({
+      turnId: 't-2',
+      done: Promise.resolve({ finalText: `followup:${text}`, reason: 'completed', lastSeq: 10 }),
+    });
+  };
+  await mgr.sendMessage({ agent: 'ask-agent', message: 'after-answer', interrupt: false });
+
+  const waited = await mgr.wait({ agents: ['ask-agent'], mode: 'all' });
+  assert.equal(waited.done[0].state, 'done');
+  assert.equal(waited.done[0].finalText, 'followup:after-answer');
+});
+
+test('sendMessage auto-answers single plain question and fails fast on multi/multiSelect/plan-review/approval', async () => {
+  let currentInteractions = [];
+  let respondCalls = [];
+  const baseWeb = makeMockBackend('web', { delayMs: 10 });
+  const web = {
+    ...baseWeb,
+    sendPrompt(sessionId) {
+      return Promise.resolve({
+        turnId: 't-1',
+        done: Promise.resolve({
+          finalText: '',
+          reason: 'input-required',
+          inputRequired: true,
+          pendingInput: ['question'],
+          pendingInteractions: currentInteractions,
+          lastSeq: 1,
+        }),
+      });
+    },
+    async getState() {
+      return { state: 'input-required', running: false, pendingInput: currentInteractions.map((i) => i.kind) };
+    },
+    async getPendingInteractions() {
+      return currentInteractions;
+    },
+    async respondInteraction(sessionId, payload) {
+      respondCalls.push(payload);
+      currentInteractions = [];
+      return { ok: true, settled: true, source: 'waterfall', kind: 'question', eventId: 'ev-s' };
+    },
+    resumeTurn() {
+      return Promise.resolve({
+        turnId: null,
+        done: Promise.resolve({ finalText: 'auto-resumed', reason: 'completed', lastSeq: 2 }),
+      });
+    },
+  };
+
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  // 1) Single plain question -> auto-answered
+  currentInteractions = [{
+    kind: 'question',
+    eventId: 'ev-single',
+    questions: [{ id: 'q1', question: 'Color?', options: [{ label: 'Red' }, { label: 'Blue' }] }],
+  }];
+  await mgr.invoke({ prompt: 'p1', name: 'single-q', mode: 'sync' });
+  const sm = await mgr.sendMessage({ agent: 'single-q', message: 'Blue', wait: true });
+  assert.equal(sm.answeredInteraction, true);
+  assert.equal(sm.state, 'done');
+  assert.equal(sm.finalText, 'auto-resumed');
+  assert.equal(respondCalls.at(-1).answer, 'Blue');
+
+  // 2) Multi-question, multiSelect, plan-review, approval -> fail-fast with details
+  const blockedCases = [
+    [{ kind: 'question', eventId: 'ev-m', questions: [{ id: 'a', question: 'A?' }, { id: 'b', question: 'B?' }] }],
+    [{ kind: 'question', eventId: 'ev-ms', questions: [{ id: 'a', question: 'Pick?', multiSelect: true }] }],
+    [{ kind: 'question', eventId: 'ev-pr', questions: [{ id: 'a', question: 'Approve plan?', intent: { kind: 'plan-review', approve: 'Yes' } }] }],
+    [{ kind: 'approval', eventId: 'ev-ap', toolName: 'bash', reason: 'run cmd' }],
+  ];
+
+  for (let i = 0; i < blockedCases.length; i++) {
+    currentInteractions = blockedCases[i];
+    const name = `blocked-${i}`;
+    await mgr.invoke({ prompt: 'p', name, mode: 'sync' });
+    await assert.rejects(
+      () => mgr.sendMessage({ agent: name, message: 'yes' }),
+      /Use respond_interaction instead\. Pending interactions:/,
+    );
+  }
+});
+
+test('Web UI reconciliation handles human answer while running and after completion', async () => {
+  const states = new Map();
+  const baseWeb = makeMockBackend('web', { delayMs: 10 });
+  const web = {
+    ...baseWeb,
+    async createSession(opts) {
+      const res = await baseWeb.createSession(opts);
+      states.set(res.sessionId, { running: false, pendingInput: ['question'], messages: [] });
+      return res;
+    },
+    sendPrompt() {
+      return Promise.resolve({
+        turnId: 't-1',
+        done: Promise.resolve({
+          finalText: '',
+          reason: 'input-required',
+          inputRequired: true,
+          pendingInput: ['question'],
+          pendingInteractions: [{ kind: 'question', eventId: 'ev-1', questions: [{ id: 'q', question: 'Q?' }] }],
+          lastSeq: 2,
+        }),
+      });
+    },
+    async getState(sessionId) {
+      const st = states.get(sessionId);
+      return { state: st.pendingInput.length ? 'input-required' : st.running ? 'running' : 'idle', running: st.running, pendingInput: st.pendingInput };
+    },
+    async getMessages(sessionId) {
+      return states.get(sessionId)?.messages || [];
+    },
+    async respondInteraction() {
+      throw new Error('should not be called when already resolved in Web UI');
+    },
+    resumeTurn(sessionId) {
+      const st = states.get(sessionId);
+      return Promise.resolve({
+        turnId: null,
+        done: new Promise((resolve) => setTimeout(() => {
+          st.running = false;
+          resolve({ finalText: 'resumed-from-webui', reason: 'completed', lastSeq: 5 });
+        }, 25)),
+      });
+    },
+  };
+
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  // Case A: human answers in Web UI while turn is still running
+  const a1 = await mgr.invoke({ prompt: 'p1', name: 'webui-run', mode: 'sync' });
+  assert.equal(a1.state, 'input-required');
+  const sid1 = mgr._resolveAgent('webui-run').sessionId;
+  states.get(sid1).pendingInput = [];
+  states.get(sid1).running = true;
+
+  const w1 = await mgr.wait({ agents: ['webui-run'], mode: 'all' });
+  assert.equal(w1.done[0].state, 'done');
+  assert.equal(w1.done[0].finalText, 'resumed-from-webui');
+
+  // Case B: human answers in Web UI and turn already finished before inspect/respondInteraction
+  const a2 = await mgr.invoke({ prompt: 'p2', name: 'webui-done', mode: 'sync' });
+  assert.equal(a2.state, 'input-required');
+  const sid2 = mgr._resolveAgent('webui-done').sessionId;
+  states.get(sid2).pendingInput = [];
+  states.get(sid2).running = false;
+  states.get(sid2).messages = [{ role: 'assistant', text: 'finished-in-webui' }];
+
+  const insp2 = await mgr.inspect('webui-done');
+  assert.equal(insp2.state, 'done');
+  assert.equal(insp2.finalText, 'finished-in-webui');
+  assert.equal(insp2.pendingInteractions, undefined);
+
+  // Also test respondInteraction detecting Web UI resolution before hitting WS
+  const a3 = await mgr.invoke({ prompt: 'p3', name: 'webui-resp', mode: 'sync' });
+  assert.equal(a3.state, 'input-required');
+  const sid3 = mgr._resolveAgent('webui-resp').sessionId;
+  states.get(sid3).pendingInput = [];
+  states.get(sid3).running = false;
+  states.get(sid3).messages = [{ role: 'assistant', text: 'already-done-in-ui' }];
+
+  const resp3 = await mgr.respondInteraction({ agent: 'webui-resp', answer: 'late' });
+  assert.equal(resp3.ok, false);
+  assert.equal(resp3.alreadyResolved, true);
+  assert.equal(resp3.state, 'done');
+  assert.equal(resp3.finalText, 'already-done-in-ui');
+});
+
+test('built-in presets include autonomous non-questioning guidance', async () => {
+  const mgr = new SubagentManager({ home: tmp, backends: { web: makeMockBackend('web') } });
+  const types = await mgr.listTypes();
+  for (const t of types.filter((x) => x.builtIn)) {
+    assert.match(t.systemPrompt, /avoid calling ask_user_question/i, `preset ${t.name} missing autonomous guidance`);
+  }
+});

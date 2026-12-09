@@ -195,7 +195,7 @@ export const TOOLS = [
   },
   {
     name: 'send_message',
-    description: 'Send a follow-up message to an idle/done subagent (new turn) or steer/queue a running subagent.',
+    description: 'Send a follow-up message to an idle/done subagent (new turn) or steer/queue a running subagent. If paused on a single plain ask_user_question (input-required), automatically answers that question and resumes the original turn; for multi-question, multiSelect, approval, or plan-review prompts, surfaces pending details and requires respond_interaction.',
     inputSchema: {
       type: 'object',
       required: ['agent', 'message'],
@@ -206,6 +206,42 @@ export const TOOLS = [
         wait: { type: 'boolean', description: 'Wait for the resulting turn to finish' },
         turnTimeoutSeconds: { type: 'number', description: 'Max execution time for this turn in seconds (0 = unlimited)' },
         timeoutSeconds: { type: 'number', description: 'Wait timeout when wait=true in seconds (default 600; does NOT abort running subagent)' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'respond_interaction',
+    description: 'Answer or cancel a pending dsh web interaction (live ask_user_question, timed continued question, plan-review, or approval/request) and resume tracking the subagent turn.',
+    inputSchema: {
+      type: 'object',
+      required: ['agent'],
+      properties: {
+        agent: { type: 'string', description: 'agentId or unique name' },
+        answers: {
+          type: 'array',
+          description: 'Structured answers per question id for ask_user_question',
+          items: {
+            type: 'object',
+            required: ['id'],
+            properties: {
+              id: { type: 'string' },
+              selected: { type: 'array', items: { type: 'string' } },
+              custom: { type: 'string' },
+            },
+            additionalProperties: false,
+          },
+        },
+        answer: { type: 'string', description: 'Shorthand answer for a single question (matches option label or sends custom text)' },
+        decision: { type: 'string', enum: ['approve', 'allowed-once', 'reject', 'rejected', 'cancel', 'cancelled'], description: 'Decision for approval/request prompts' },
+        action: { type: 'string', enum: ['answer', 'approve', 'reject', 'cancel'], description: 'Action to perform (default answer/approve)' },
+        eventId: { type: 'string', description: 'Optional specific waterfall eventId' },
+        callId: { type: 'string', description: 'Optional tool callId (needed when selecting among multiple or continued questions)' },
+        kind: { type: 'string', enum: ['question', 'approval'], description: 'Optional interaction kind filter' },
+        reason: { type: 'string', description: 'Optional cancellation/rejection reason' },
+        wait: { type: 'boolean', description: 'Wait for the resumed turn to finish (default false)' },
+        turnTimeoutSeconds: { type: 'number', description: 'Max execution time for the resumed turn in seconds (0 = unlimited)' },
+        timeoutSeconds: { type: 'number', description: 'Wait timeout when wait=true in seconds (default 600)' },
       },
       additionalProperties: false,
     },
@@ -352,6 +388,7 @@ export function createMcpServer({ manager = createDefaultManager(), notify, excl
       case 'invoke': return manager.invoke(args);
       case 'batch_invoke': return manager.batchInvoke(args);
       case 'send_message': return manager.sendMessage(args);
+      case 'respond_interaction': return manager.respondInteraction(args);
       case 'wait_subagents': return manager.wait({ ...args, onProgress });
       case 'inspect_subagent': return manager.inspect(args.agent, args);
       case 'manage_subagents': return manager.manage(args);

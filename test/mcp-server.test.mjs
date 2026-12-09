@@ -46,8 +46,9 @@ test('createMcpServer handles initialize, tools/list, tools/call, and progress n
     assert.deepEqual(init.result.capabilities.resources, {});
 
     const list = await srv.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(list.result.tools.length, 14);
-    assert.equal(TOOLS.length, 14);
+    assert.equal(list.result.tools.length, 15);
+    assert.equal(TOOLS.length, 15);
+    assert.ok(list.result.tools.some((t) => t.name === 'respond_interaction'));
     const cfgTool = list.result.tools.find((t) => t.name === 'configure_models');
     assert.equal(cfgTool._meta.ui.resourceUri, MODELS_APP_URI);
     assert.equal(cfgTool._meta['com.google.antigravity/ui'].entrypoints.length, 2);
@@ -99,6 +100,13 @@ test('createMcpServer handles initialize, tools/list, tools/call, and progress n
       params: { name: 'unknown_tool', arguments: {} },
     });
     assert.equal(errRes.result.isError, true);
+
+    const respRes = await srv.handleMessage({
+      jsonrpc: '2.0', id: 6, method: 'tools/call',
+      params: { name: 'respond_interaction', arguments: { agent: 'w1', answer: 'ok' } },
+    });
+    assert.equal(respRes.result.isError, true);
+    assert.match(respRes.result.content[0].text, /respondInteraction/);
   } finally {
     await fs.rm(tmp, { recursive: true, force: true });
   }

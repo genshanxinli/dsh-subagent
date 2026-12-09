@@ -159,3 +159,38 @@ test('waitForTargets headless wakes up immediately via fs.watch on atomic file u
   assert.equal(res.done[0].finalText, 'headless complete');
   assert.ok(Date.now() - t0 < 2000, 'should wake up from fs.watch before fallback interval');
 });
+
+test('waitForTargets surfaces pendingInteractions and interactionError on input-required', async () => {
+  const home = await mkHome([
+    { agentId: 'dsh-q1', name: 'q-worker', backend: 'web', sessionId: 'session-q1', state: 'running' },
+    { agentId: 'dsh-q2', name: 'q-err', backend: 'web', sessionId: 'session-q2', state: 'running' },
+  ]);
+
+  const mockWeb = {
+    async _ensureAuth() {},
+    async getState(sid) {
+      if (sid === 'session-q1') return { running: false, state: 'input-required', pendingInput: ['question'] };
+      return { running: true, state: 'running' };
+    },
+    async rpc() {
+      return { reason: 'input-required', state: { pendingInput: ['approval'] } };
+    },
+    async getPendingInteractions(sid) {
+      if (sid === 'session-q1') {
+        return [{ kind: 'question', eventId: 'ev-1', questions: [{ id: 'x', question: 'Pick one?' }] }];
+      }
+      throw new Error('interactions=none');
+    },
+    async getMessages() { return []; },
+  };
+
+  const res1 = await waitForTargets({ home, agents: ['q-worker'], webClient: mockWeb });
+  assert.equal(res1.done[0].state, 'input-required');
+  assert.equal(res1.done[0].pendingInteractions.length, 1);
+  assert.equal(res1.done[0].pendingInteractions[0].questions[0].id, 'x');
+
+  const res2 = await waitForTargets({ home, agents: ['q-err'], webClient: mockWeb });
+  assert.equal(res2.done[0].state, 'input-required');
+  assert.deepEqual(res2.done[0].pendingInteractions, []);
+  assert.match(res2.done[0].interactionError, /interactions=none/);
+});

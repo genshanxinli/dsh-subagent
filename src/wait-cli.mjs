@@ -201,7 +201,7 @@ async function waitWebTarget(client, target, { home, deadline, pollMs, maxText, 
   await client._ensureAuth();
   const buildResult = async (state, reason, extra = {}) => {
     const freshRec = await readAgentRecord(home, target.agentId);
-    let text = freshRec?.finalText || '';
+    let text = freshRec?.finalText || freshRec?.lastText || '';
     if (!text && typeof client.getMessages === 'function') {
       try {
         const msgs = await client.getMessages(target.sessionId);
@@ -224,10 +224,24 @@ async function waitWebTarget(client, target, { home, deadline, pollMs, maxText, 
     };
   };
 
+  const fetchPending = async (expectedKinds) => {
+    if (typeof client.getPendingInteractions !== 'function') return {};
+    try {
+      const pendingInteractions = await client.getPendingInteractions(target.sessionId, {
+        expectedKinds,
+        includeContinued: false,
+      });
+      return { pendingInteractions };
+    } catch (err) {
+      return { pendingInteractions: [], interactionError: err?.message || String(err) };
+    }
+  };
+
   const st0 = await client.getState(target.sessionId);
   if (!isWebStateRunning(st0)) {
     if (Array.isArray(st0?.pendingInput) && st0.pendingInput.length > 0) {
-      return buildResult('input-required', 'input-required', { pendingInput: st0.pendingInput });
+      const details = await fetchPending(st0.pendingInput);
+      return buildResult('input-required', 'input-required', { pendingInput: st0.pendingInput, ...details });
     }
     return buildResult('done', st0?.state || 'idle');
   }
@@ -245,8 +259,11 @@ async function waitWebTarget(client, target, { home, deadline, pollMs, maxText, 
     const reason = w?.reason || '';
     if (reason === 'timeout') continue;
     if (reason === 'input-required') {
+      const pendingInput = w?.state?.pendingInput;
+      const details = await fetchPending(pendingInput);
       return buildResult('input-required', 'input-required', {
-        pendingInput: w?.state?.pendingInput,
+        pendingInput,
+        ...details,
       });
     }
     if (TERMINAL_REASONS.has(reason) || !isWebStateRunning(w?.state)) {

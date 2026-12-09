@@ -1,7 +1,7 @@
 # dsh-subagent (DeepSeek Harness subagents)
 
 MCP server `dsh-subagent` drives the user's `dsh` (DeepSeek Harness) as subagents. Core tools:
-`dsh_status`, `dsh_connect`, `list_models`, `configure_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
+`dsh_status`, `dsh_connect`, `list_models`, `configure_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `respond_interaction`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
 Full runbook: skill `dsh-subagent`.
 
 ## Prefer these tools when
@@ -19,16 +19,16 @@ Otherwise use Antigravity's native subagents.
 4. Give every subagent a self-contained prompt: goal, paths, constraints, expected concise output.
 5. **Share the returned `webUrl` with the user** so they can watch live.
 6. **Event-driven wait (0 tokens, instant wakeup in Antigravity)**:
-   - Preferred (no 180s MCP timeout, instant wakeup on completion): launch `run_command` in the background (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 900`) running `node ~/.gemini/config/plugins/dsh-subagent/src/wait-cli.mjs --agent <name1,name2> --mode all` and **end your turn**. When the dsh turn finishes (or hits `input-required`/`error`), `wait-cli.mjs` receives the `session/wait` event, prints the JSON summary, and exits immediately—Antigravity wakes you up right away at 0 token cost.
+   - Preferred (no 180s MCP timeout, instant wakeup on completion): launch `run_command` in the background (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 900`) running `node ~/.gemini/config/plugins/dsh-subagent/src/wait-cli.mjs --agent <name1,name2> --mode all` and **end your turn**. When the dsh turn finishes (or hits `input-required`/`error`), `wait-cli.mjs` receives the `session/wait` event, prints the JSON summary (including `pendingInteractions`), and exits immediately—Antigravity wakes you up right away at 0 token cost.
    - Short tasks (`< 2 min`) or hosts without background `run_command`: use one `wait_subagents` call (`mode:"all"` or `"any"`, `timeoutSeconds: 120`–`150`). Never chain back-to-back `wait_subagents` calls.
-7. Steer with `send_message` (`interrupt:true` redirects a running agent; `false` queues; idle agent starts a new turn).
+7. Steer & interactive prompts: `send_message` (`interrupt:true` redirects a running agent; `false` queues; idle agent starts a new turn; on `input-required`, auto-answers a single plain `ask_user_question`). Use `respond_interaction` for structured `answers`, `plan-review`, `approval/request`, or timed `continued` questions (`wait` defaults to `false`).
 
 ## Hygiene (critical)
 - **Never poll `inspect_subagent` or tight-loop `wait_subagents`**: for long tasks in Antigravity, prefer background `run_command` with `node ~/.gemini/config/plugins/dsh-subagent/src/wait-cli.mjs --agent <names> --mode all` (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 900`) and end your turn (0 tokens, instant event wakeup without 180s MCP drops or timer blind spots). For short tasks, one `wait_subagents(timeoutSeconds <= 150)` is fine. `wait_subagents(timeoutSeconds)` only caps one wait call (never aborts the agent); per-turn execution is unlimited by default (`turnTimeoutSeconds: 0`), and default `permissionMode` is `danger-full-access` (full permissions, no manual approval prompts). Inspect only for a one-off peek or debugging.
 - Parallel agents that write files: `workspace:"worktree"`/`isolation:"worktree"` (default for `coder`). Never let two agents edit the same checkout. On `dsh web`, `worktreeProvider:"auto"` (default) uses `dsh`'s native `forgePanel/requestWorktree` (`<repo>/.agents/worktrees/`) and falls back to local git worktree if unavailable.
 - Review before merging: `worktree(action:"diff")` → `merge_check` → `land` (`strategy`: `merge|squash|cherry-pick|patch`) → `cleanup`. Show the diff summary to the user; do not land unreviewed work.
 - `dsh web` running but unauthenticated: ask the user for their `dsh web` launch URL, then `dsh_connect`. Never bypass, guess, or scrape credentials/tokens.
-- State `input-required`/approval wait: tell the user to approve in the Web UI, or `send_message`; don't spin.
+- State `input-required` / `pendingInteractions`: answer routine technical `ask_user_question` via `respond_interaction` (or `send_message` for a single plain question) to resume the original turn; for `approval/request`, `plan-review`, destructive choices, or requirement ambiguity, ask the human user (or share `webUrl` for Web UI confirmation) before answering; don't spin.
 - `manage_subagents(action:"set_model")` changes a running agent's model; `cancel`/`kill`/`archive`/`cleanup` end them. Clean up finished worktrees.
 - Non-git cwd: worktree isolation falls back to the shared cwd; run writers serially there.
 - Keep returned reports concise; summarize for the user rather than pasting raw output.

@@ -39,13 +39,14 @@
 | `list_types` | 列出内置 (`general` `explorer` `coder` `reviewer` `debugger` `tester` `planner` `fast`) 与自定义类型 |
 | `invoke` | 启动单个 subagent（async / sync） |
 | `batch_invoke` | 并行启动多个 subagent |
-| `send_message` | 续聊 / 引导（`interrupt: true/false`） |
-| `wait_subagents` | 事件驱动等待（`any` / `all`） |
-| `inspect_subagent` | 一次性查看进度、工具调用、token |
+| `send_message` | 续聊 / 引导（`interrupt: true/false`）；挂起单题普通提问时可自动代答 |
+| `respond_interaction` | 代答/结算 `ask_user_question`、`continued` 计时问题、`plan-review` 或 `approval/request`，并续接原 turn |
+| `wait_subagents` | 事件驱动等待（`any` / `all`），挂起时透出 `pendingInteractions` 详情 |
+| `inspect_subagent` | 一次性查看进度、挂起交互详情、工具调用、token |
 | `manage_subagents` | `list` `status` `inspect` `cancel` `kill` `kill_all` `set_model` `archive` `cleanup` |
 | `worktree` | `diff` `status` `merge_check` `land` `cleanup` `bases` `restore` |
 
-典型流程：`dsh_status` → `invoke`/`batch_invoke(tasks[].workspace: "worktree")` → 把 `webUrl` 发给用户 → `wait_subagents` → `worktree diff` → `merge_check` → `land` → `cleanup`。详见 [SKILL.md](skills/dsh-subagent/SKILL.md)。
+典型流程：`dsh_status` → `invoke`/`batch_invoke(tasks[].workspace: "worktree")` → 把 `webUrl` 发给用户 → `wait_subagents`（若遇 `input-required` 可用 `respond_interaction` 代答并续接） → `worktree diff` → `merge_check` → `land` → `cleanup`。详见 [SKILL.md](skills/dsh-subagent/SKILL.md)。
 
 ## 环境变量 Environment
 | 变量 | 默认 | 说明 |
