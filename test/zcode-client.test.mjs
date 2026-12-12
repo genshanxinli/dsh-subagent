@@ -268,6 +268,7 @@ function mkClient(extra = {}) {
     cliPath: fakeCli,
     builtinConfigPath: fakeBuiltinCfg,
     personalConfigPath: fakeProviderCfg,
+    syncTasksIndex: false,
     env: { FAKE_ZCODE_LOG: logFile },
     ...extra,
   });
@@ -464,5 +465,188 @@ test('error turn, abort, steer, and process crash auto-recovery', async () => {
     assert.equal(okRes.finalText, 'zcode-reply:after crash');
   } finally {
     await c.destroy();
+  }
+});
+
+async function createFakeZcodeTasksDb(dbPath) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE hosts (
+      host_id TEXT PRIMARY KEY,
+      name TEXT NOT NULL
+    );
+    INSERT INTO hosts (host_id, name) VALUES ('local', 'local');
+    CREATE TABLE projects (
+      project_id TEXT PRIMARY KEY,
+      host_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      name_overridden INTEGER NOT NULL DEFAULT 0,
+      position INTEGER NOT NULL,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      pinned_at INTEGER,
+      deleted INTEGER NOT NULL DEFAULT 0,
+      deleted_at INTEGER,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE project_roots (
+      project_id TEXT NOT NULL,
+      root_path TEXT NOT NULL,
+      position INTEGER NOT NULL,
+      is_primary INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY(project_id, root_path)
+    );
+    CREATE TABLE tasks (
+      workspace_key TEXT NOT NULL,
+      workspace_path TEXT NOT NULL,
+      workspace_identity TEXT,
+      task_id TEXT NOT NULL,
+      title TEXT NOT NULL DEFAULT '',
+      task_status TEXT,
+      provider TEXT,
+      mode TEXT NOT NULL DEFAULT 'build',
+      model TEXT,
+      migration_source TEXT,
+      forked_from_task_id TEXT,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      unread_at INTEGER,
+      last_unread_at INTEGER NOT NULL DEFAULT 0,
+      pinned INTEGER NOT NULL DEFAULT 0,
+      archived INTEGER NOT NULL DEFAULT 0,
+      deleted INTEGER NOT NULL DEFAULT 0,
+      title_overridden INTEGER NOT NULL DEFAULT 0,
+      meta_json TEXT NOT NULL DEFAULT '{}',
+      searchable_text TEXT NOT NULL DEFAULT '',
+      cron_automation_id TEXT,
+      off_peak_task_id TEXT,
+      host_id TEXT,
+      root_path TEXT,
+      project_id TEXT,
+      execution_directories TEXT,
+      sort_order INTEGER,
+      cli_title TEXT,
+      handoff_pending INTEGER NOT NULL DEFAULT 0,
+      cli_title_source TEXT,
+      cli_created_at INTEGER,
+      cli_updated_at INTEGER,
+      cli_last_outcome TEXT,
+      cli_deleted INTEGER,
+      worktree_root TEXT,
+      unarchived_at INTEGER,
+      PRIMARY KEY (workspace_key, task_id)
+    );
+  `);
+  db.close();
+}
+
+test('tasks-index.sqlite sync: creates, updates status/model/error, matches project, and degrades cleanly', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dbPath = path.join(tmp, 'tasks-index.sqlite');
+  const defaultWs = path.join(tmp, 'default-ws');
+  await createFakeZcodeTasksDb(dbPath);
+
+  const c = mkClient({
+    syncTasksIndex: true,
+    tasksIndexPath: dbPath,
+    defaultWorkspacePath: defaultWs,
+  });
+
+  try {
+    // 1. Default workspace fallback when no project matches cwd
+    const s1 = await c.createSession({
+      cwd: tmp,
+      title: '[fast] greet-user',
+      provider: 'opendesign',
+      model: 'deepseek-v4.1-flash-eco',
+      reasoningEffort: 'low',
+      permissionMode: 'danger-full-access',
+    });
+
+    const readRow = (taskId) => {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        return db.prepare('SELECT * FROM tasks WHERE task_id = ?').get(taskId);
+      } finally {
+        db.close();
+      }
+    };
+
+    let row = readRow(s1.sessionId);
+    assert.ok(row, 'expected task row to be inserted on createSession');
+    assert.equal(row.workspace_key, defaultWs);
+    assert.equal(row.workspace_path, defaultWs);
+    assert.equal(row.root_path, defaultWs);
+    assert.equal(row.project_id, null);
+    assert.equal(row.title, '[fast] greet-user');
+    assert.equal(row.task_status, 'running');
+    assert.equal(row.provider, 'glm');
+    assert.equal(row.mode, 'yolo');
+    assert.equal(row.model, 'custom:opendesign/deepseek-v4.1-flash-eco');
+    assert.equal(row.host_id, 'local');
+    assert.equal(row.worktree_root, tmp);
+    const meta1 = JSON.parse(row.meta_json);
+    assert.equal(meta1.taskId, s1.sessionId);
+    assert.equal(meta1.model, 'custom:opendesign/deepseek-v4.1-flash-eco');
+
+    // 2. Completed turn updates task_status, cli_last_outcome, and searchable_text
+    const res1 = await (await c.sendPrompt(s1.sessionId, 'say hello')).done;
+    assert.equal(res1.reason, 'completed');
+    row = readRow(s1.sessionId);
+    assert.equal(row.task_status, 'completed');
+    assert.equal(row.cli_last_outcome, 'completed');
+    assert.match(row.searchable_text, /zcode-reply:say hello/);
+    assert.ok(row.updated_at >= row.created_at);
+
+    // 3. setModel updates model column and meta_json
+    await c.setModel(s1.sessionId, { provider: 'opendesign', model: 'glm-5.4', reasoningEffort: 'high' });
+    row = readRow(s1.sessionId);
+    assert.equal(row.model, 'custom:opendesign/glm-5.4');
+    assert.equal(JSON.parse(row.meta_json).model, 'custom:opendesign/glm-5.4');
+
+    // 4. Error turn updates task_status and cli_last_outcome to error
+    const errRes = await (await c.sendPrompt(s1.sessionId, '__FAIL__')).done;
+    assert.equal(errRes.reason, 'error');
+    row = readRow(s1.sessionId);
+    assert.equal(row.task_status, 'error');
+    assert.equal(row.cli_last_outcome, 'error');
+
+    // 5. Project match when cwd is inside a registered project root
+    const projRoot = path.join(tmp, 'my-repo');
+    const subDir = path.join(projRoot, 'packages', 'app');
+    fs.mkdirSync(subDir, { recursive: true });
+    const dbW = new DatabaseSync(dbPath);
+    const now = Date.now();
+    dbW.prepare('INSERT INTO projects (project_id, host_id, name, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run('proj_1', 'local', 'my-repo', 0, now, now);
+    dbW.prepare('INSERT INTO project_roots (project_id, root_path, position, is_primary) VALUES (?, ?, ?, ?)').run('proj_1', projRoot, 0, 1);
+    dbW.close();
+
+    const s2 = await c.createSession({
+      cwd: subDir,
+      title: '[coder] fix-bug',
+      provider: 'opendesign',
+      model: 'deepseek-v4.1-flash',
+    });
+    const row2 = readRow(s2.sessionId);
+    assert.ok(row2);
+    assert.equal(row2.project_id, 'proj_1');
+    assert.equal(row2.root_path, projRoot);
+    assert.equal(row2.workspace_key, subDir);
+    assert.equal(row2.workspace_path, subDir);
+  } finally {
+    await c.destroy();
+  }
+
+  // 6. Non-existent DB path is a safe no-op (never creates DB or throws)
+  const missingDb = path.join(tmp, 'does-not-exist.sqlite');
+  const c2 = mkClient({ syncTasksIndex: true, tasksIndexPath: missingDb });
+  try {
+    const s3 = await c2.createSession({ cwd: tmp, title: 'noop' });
+    const r3 = await (await c2.sendPrompt(s3.sessionId, 'hi')).done;
+    assert.equal(r3.reason, 'completed');
+    assert.equal(fs.existsSync(missingDb), false);
+  } finally {
+    await c2.destroy();
   }
 });

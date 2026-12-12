@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
+import { ZcodeTaskIndexSync } from './zcode-task-index.mjs';
 
 const ZCODE_VALID_MODES = new Set(['yolo', 'build', 'edit', 'plan', 'guarded']);
 
@@ -237,6 +238,9 @@ export class ZcodeAppServerClient {
     env = {},
     startupTimeoutMs = 15000,
     rpcTimeoutMs = 60000,
+    syncTasksIndex,
+    tasksIndexPath,
+    defaultWorkspacePath,
   } = {}) {
     this.kind = 'zcode';
     this._preferredCli = cliPath;
@@ -247,6 +251,11 @@ export class ZcodeAppServerClient {
     this._extraEnv = env;
     this._startupTimeoutMs = startupTimeoutMs;
     this._rpcTimeoutMs = rpcTimeoutMs;
+    this._taskIndex = new ZcodeTaskIndexSync({
+      enabled: syncTasksIndex,
+      dbPath: tasksIndexPath,
+      defaultWorkspacePath,
+    });
 
     this._proc = null;
     this._rl = null;
@@ -596,6 +605,13 @@ export class ZcodeAppServerClient {
       sess.state = reason === 'error' ? 'error' : 'idle';
       if (sess.activeTurn === turn) sess.activeTurn = null;
 
+      const zStatus = reason === 'completed' ? 'completed' : reason === 'aborted' ? 'stopped' : 'error';
+      await this._taskIndex.updateSession(sess.sessionId, {
+        status: zStatus,
+        lastOutcome: zStatus,
+        lastText: finalText,
+      });
+
       try {
         if (usage) turn.onEvent?.({ type: 'usage', ...usage, usage });
         turn.onEvent?.({ type: 'turn_end', reason, finalText, ...(error ? { error } : {}) });
@@ -645,6 +661,7 @@ export class ZcodeAppServerClient {
     model,
     reasoningEffort,
     permissionMode,
+    title,
   } = {}) {
     const absCwd = path.resolve(cwd || process.cwd());
     const created = await this._rpc('session/create', {
@@ -702,6 +719,17 @@ export class ZcodeAppServerClient {
       activeTurn: null,
     });
 
+    await this._taskIndex.upsertSession({
+      sessionId,
+      cwd: absCwd,
+      title,
+      mode: zMode,
+      provider: selectedModel?.provider || provider,
+      model: selectedModel?.model || model,
+      reasoningEffort: selectedModel?.reasoningEffort || reasoningEffort,
+      status: 'running',
+    });
+
     return {
       sessionId,
       model: selectedModel,
@@ -715,6 +743,7 @@ export class ZcodeAppServerClient {
 
     sess.state = 'running';
     sess.streamedText = '';
+    this._taskIndex.updateSession(sessionId, { status: 'running' }).catch(() => {});
 
     let finish;
     const done = new Promise((resolve) => {
@@ -746,6 +775,7 @@ export class ZcodeAppServerClient {
       if (turn.timeoutTimer) clearTimeout(turn.timeoutTimer);
       sess.activeTurn = null;
       sess.state = 'error';
+      await this._taskIndex.updateSession(sessionId, { status: 'error', lastOutcome: 'error' });
       finish({ finalText: '', reason: 'error', error: err.message });
     }
 
@@ -773,6 +803,13 @@ export class ZcodeAppServerClient {
     const updated = await this._applyModel(sessionId, { provider, model, reasoningEffort });
     const sess = this._sessions.get(sessionId);
     if (sess && updated) sess.model = updated;
+    if (updated) {
+      await this._taskIndex.updateSession(sessionId, {
+        provider: updated.provider,
+        model: updated.model,
+        reasoningEffort: updated.reasoningEffort,
+      });
+    }
     return updated;
   }
 
