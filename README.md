@@ -59,7 +59,9 @@
 | `DSH_SUBAGENT_HOME` | `~/.dsh-subagent` | 状态、类型、`config.json`、worktree 目录 |
 | `DSH_ENABLED_MODELS` | `opendesign/deepseek-v4.1-flash,opendesign/deepseek-v4.1-flash-eco` | 无 `config.json` 时的初始启用模型（`*` 表示全部） |
 | `DSH_TURN_TIMEOUT_SECONDS` | `0` | 无 `config.json` 时的默认单轮执行超时秒数（`0` = 不限时；`wait_subagents` 的 `timeoutSeconds` 仅限制单次等待，不中止任务） |
-| `DSH_BACKEND` | `auto` | `auto` / `web` / `headless` |
+| `DSH_BACKEND` | `auto`（当前 `mcp_config.json` 临时设为 `zcode`） | `auto` / `web` / `headless` / `zcode` |
+| `ZCODE_CLI` | 自动探测 | `zcode.cjs` 路径（默认自动探测 AppImage 挂载点或 `PATH`） |
+| `ZCODE_NODE_BIN` | `process.execPath` | 启动 `zcode.cjs app-server` 使用的 Node 路径 |
 
 ## CLI 调试模式
 ```bash

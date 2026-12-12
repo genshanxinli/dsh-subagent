@@ -5,6 +5,9 @@
       "args": [
         "${PLUGIN_ROOT}/src/mcp-server.mjs"
       ],
+      "env": {
+        "DSH_BACKEND": "zcode"
+      },
       "tools": {
         "dsh_status": { "eager": true },
         "dsh_connect": { "eager": true },
