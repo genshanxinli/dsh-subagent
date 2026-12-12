@@ -619,6 +619,7 @@ export class SubagentManager {
     const effApproval = approvalPolicy || 'never';
     let sessionRes = await client.createSession({
       cwd: effCwd,
+      ...(worktreeInfo ? { autoWorkspace: false } : {}),
       provider: effProvider,
       model: effModel,
       reasoningEffort: effEffort,
@@ -645,6 +646,7 @@ export class SubagentManager {
       }
       sessionRes = await client.createSession({
         cwd: effCwd,
+        ...(worktreeInfo ? { autoWorkspace: false } : {}),
         provider: effProvider,
         model: effModel,
         reasoningEffort: effEffort,

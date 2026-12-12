@@ -6,7 +6,7 @@
 //   POST /api/<ns>/<method>  body {type:'client-request',rpcId,method:'ns/method',payload:{args}}
 //   single-request methods:  args = { request: {...} }   (parameter name is `request`)
 //   no-arg methods:          args = {}                    (session/modelCatalog, permissionPresets/catalog)
-//   namespaces: session/*, permissionPresets/{catalog,set}, workspace/{archiveSession,unarchiveSession}
+//   namespaces: session/*, permissionPresets/{catalog,set}, workspace/{create,archiveSession,unarchiveSession}
 
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
@@ -384,6 +384,22 @@ export class DshWebClient {
     return out;
   }
 
+  /**
+   * Resolve or create the dsh Workspace for a directory path.
+   * Returns undefined if the server does not support workspace/create or rejects the path.
+   */
+  async resolveWorkspaceId(cwd) {
+    if (!cwd) return undefined;
+    await this._ensureAuth();
+    try {
+      const res = await this.rpc('workspace', 'create', { request: { path: path.resolve(cwd) } });
+      return res?.workspace?.id || undefined;
+    } catch (e) {
+      if (e instanceof DshAuthError) throw e;
+      return undefined;
+    }
+  }
+
   async createSession({
     cwd,
     provider,
@@ -392,6 +408,7 @@ export class DshWebClient {
     permissionMode = 'danger-full-access',
     title,
     workspaceId,
+    autoWorkspace = true,
     agentPreset,
     worktree = false,
     worktreeFrom = null,
@@ -399,9 +416,13 @@ export class DshWebClient {
   } = {}) {
     await this._ensureAuth();
     const warnings = [];
+    let effWorkspaceId = workspaceId;
+    if (effWorkspaceId === undefined && autoWorkspace && cwd) {
+      effWorkspaceId = await this.resolveWorkspaceId(cwd);
+    }
     const req = { sessionId: `session-${randomUUID()}` };
-    if (cwd) req.cwd = cwd;
-    if (workspaceId) req.workspaceId = workspaceId;
+    if (effWorkspaceId) req.workspaceId = effWorkspaceId;
+    else if (cwd) req.cwd = cwd;
     if (agentPreset) req.agentPreset = agentPreset;
     const created = await this.rpc('session', 'create', { request: req });
     const sessionId = created.sessionId;

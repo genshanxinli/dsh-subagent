@@ -229,6 +229,13 @@ before(async () => {
         }
         case 'session/page': return reply(res, env.rpcId, { ok: true, value: { records: [...events].reverse().map((event) => ({ type: 'event', event })), hasMore: false } });
         case 'session/list': return reply(res, env.rpcId, { ok: true, value: { items: [{ sessionId: 's1' }] } });
+        case 'workspace/create': {
+          if (r.path === '/ws-known') {
+            return reply(res, env.rpcId, { ok: true, value: { workspace: { id: 'ws-1', path: '/ws-known', title: 'ws-known' }, created: false } });
+          }
+          res.writeHead(404);
+          return res.end();
+        }
         case 'workspace/archiveSession': return reply(res, env.rpcId, { ok: true, value: { archived: true } });
         case 'forgePanel/requestWorktree': {
           if (a.name === 'taken-branch') {
@@ -409,14 +416,39 @@ test('createSession: create + selectModel + permission + rename', async () => {
   assert.equal(s.webUrl, `${base}/?session=${encodeURIComponent(s.sessionId)}`);
   assert.deepEqual(s.model, { provider: 'p1', model: 'm2' });
   const eps = calls.map((x) => x.ep);
-  assert.deepEqual(eps, ['session/create', 'session/modelCatalog', 'session/selectModel', 'permissionPresets/set', 'session/rename']);
-  assert.equal(calls[0].args.request.cwd, '/w');
+  assert.deepEqual(eps, ['workspace/create', 'session/create', 'session/modelCatalog', 'session/selectModel', 'permissionPresets/set', 'session/rename']);
+  const createCall = calls.find((x) => x.ep === 'session/create');
+  assert.equal(createCall.args.request.cwd, '/w');
+  assert.equal(createCall.args.request.workspaceId, undefined);
   assert.ok(s.warnings.some((w) => /default/.test(w)));
 
   reset();
   await c.createSession({ cwd: '/w2' });
   const permCall = calls.find((x) => x.ep === 'permissionPresets/set');
   assert.equal(permCall.args.request.preset, 'danger-full-access');
+
+  // Auto-resolves workspaceId from cwd and omits cwd in session/create (dsh rejects both)
+  reset();
+  await c.createSession({ cwd: '/ws-known' });
+  const wsCreate = calls.find((x) => x.ep === 'session/create');
+  assert.equal(wsCreate.args.request.workspaceId, 'ws-1');
+  assert.equal(wsCreate.args.request.cwd, undefined);
+
+  // Explicit workspaceId skips workspace/create and omits cwd
+  reset();
+  await c.createSession({ cwd: '/ws-known', workspaceId: 'ws-explicit' });
+  assert.equal(calls.some((x) => x.ep === 'workspace/create'), false);
+  const explicitCreate = calls.find((x) => x.ep === 'session/create');
+  assert.equal(explicitCreate.args.request.workspaceId, 'ws-explicit');
+  assert.equal(explicitCreate.args.request.cwd, undefined);
+
+  // autoWorkspace: false skips workspace/create and passes cwd
+  reset();
+  await c.createSession({ cwd: '/ws-known', autoWorkspace: false });
+  assert.equal(calls.some((x) => x.ep === 'workspace/create'), false);
+  const noWsCreate = calls.find((x) => x.ep === 'session/create');
+  assert.equal(noWsCreate.args.request.cwd, '/ws-known');
+  assert.equal(noWsCreate.args.request.workspaceId, undefined);
 });
 
 test('sendPrompt streams events and resolves final text', async () => {
