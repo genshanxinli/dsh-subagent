@@ -65,6 +65,17 @@ export function parseModelKey(key) {
   return { provider: provider || undefined, model: model || undefined };
 }
 
+const VALID_DEFAULT_BACKENDS = new Set(['auto', 'web', 'headless', 'zcode']);
+
+function parseDefaultBackend(val) {
+  if (val === undefined || val === null || val === '') return undefined;
+  const s = String(val).trim().toLowerCase();
+  if (!VALID_DEFAULT_BACKENDS.has(s)) {
+    throw new Error(`defaultBackend must be one of: auto, web, headless, zcode (got "${val}")`);
+  }
+  return s;
+}
+
 function parseNonNegativeSeconds(val, fallback = 0) {
   if (val === undefined || val === null || val === '') return fallback;
   const num = Number(val);
@@ -108,11 +119,13 @@ function normalizeModelConfig(raw = {}) {
     defaultModel = enabledModels[0] || DEFAULT_MODEL;
   }
   const defaultTurnTimeoutSeconds = parseNonNegativeSeconds(raw.defaultTurnTimeoutSeconds, 0);
+  const defaultBackend = parseDefaultBackend(raw.defaultBackend);
   return {
     enabledModels,
     defaultModel,
     allowAllModels,
     defaultTurnTimeoutSeconds,
+    ...(defaultBackend ? { defaultBackend } : {}),
     ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
   };
 }
@@ -236,6 +249,10 @@ export class SubagentManager {
     await writeJsonAtomic(path.join(this.home, 'config.json'), this._config);
   }
 
+  _getEffectiveDefaultBackend() {
+    return this._config?.defaultBackend || this.defaultBackend || 'auto';
+  }
+
   async getModelConfig() {
     await this.init();
     return {
@@ -243,18 +260,21 @@ export class SubagentManager {
       defaultModel: this._config.defaultModel,
       allowAllModels: Boolean(this._config.allowAllModels),
       defaultTurnTimeoutSeconds: this._config.defaultTurnTimeoutSeconds ?? 0,
+      defaultBackend: this._getEffectiveDefaultBackend(),
       ...(this._config.updatedAt ? { updatedAt: this._config.updatedAt } : {}),
     };
   }
 
-  async setModelConfig({ enabledModels, defaultModel, allowAllModels, defaultTurnTimeoutSeconds, reset } = {}) {
+  async setModelConfig({ enabledModels, defaultModel, allowAllModels, defaultTurnTimeoutSeconds, defaultBackend, reset } = {}) {
     await this.init();
     if (reset) {
+      const nextBackend = defaultBackend !== undefined ? defaultBackend : this._config.defaultBackend;
       this._config = normalizeModelConfig({
         enabledModels: [...DEFAULT_ENABLED_MODELS],
         defaultModel: DEFAULT_MODEL,
         allowAllModels: false,
         defaultTurnTimeoutSeconds: 0,
+        ...(nextBackend ? { defaultBackend: nextBackend } : {}),
         updatedAt: this.now(),
       });
     } else {
@@ -265,6 +285,7 @@ export class SubagentManager {
         defaultTurnTimeoutSeconds: defaultTurnTimeoutSeconds !== undefined
           ? defaultTurnTimeoutSeconds
           : (this._config.defaultTurnTimeoutSeconds ?? 0),
+        defaultBackend: defaultBackend !== undefined ? defaultBackend : this._config.defaultBackend,
         updatedAt: this.now(),
       };
       this._config = normalizeModelConfig(next);
@@ -350,7 +371,7 @@ export class SubagentManager {
       zcode,
       activeAgents,
       totalAgents: all.length,
-      defaultBackend: this.defaultBackend,
+      defaultBackend: this._getEffectiveDefaultBackend(),
     };
   }
 
@@ -358,36 +379,38 @@ export class SubagentManager {
     await this.init();
     let resolvedBackend = null;
     let rawModels = null;
-    const requested = backend || (this.defaultBackend === 'zcode' ? 'zcode' : undefined);
-    if (requested === 'web') {
+    if (backend === 'web') {
       if (!this.backends.web) throw new Error('Web backend is not configured');
       resolvedBackend = 'web';
       rawModels = await this.backends.web.listModels();
-    } else if (requested === 'headless') {
+    } else if (backend === 'headless') {
       if (!this.backends.headless) throw new Error('Headless backend is not configured');
       resolvedBackend = 'headless';
       rawModels = await this.backends.headless.listModels();
-    } else if (requested === 'zcode') {
+    } else if (backend === 'zcode') {
       if (!this.backends.zcode) throw new Error('ZCode backend is not configured');
       resolvedBackend = 'zcode';
       rawModels = await this.backends.zcode.listModels();
     } else {
-      if (this.backends.web) {
-        const av = await this.backends.web.available();
-        if (av.ok) {
-          resolvedBackend = 'web';
-          rawModels = await this.backends.web.listModels();
+      const effective = this._getEffectiveDefaultBackend();
+      const order = effective === 'zcode'
+        ? ['zcode', 'web', 'headless']
+        : effective === 'headless'
+          ? ['headless', 'web', 'zcode']
+          : ['web', 'headless', 'zcode'];
+      for (const kind of order) {
+        const client = this.backends[kind];
+        if (!client) continue;
+        if (kind === 'headless') {
+          resolvedBackend = 'headless';
+          rawModels = await client.listModels();
+          break;
         }
-      }
-      if (!rawModels && this.backends.headless) {
-        resolvedBackend = 'headless';
-        rawModels = await this.backends.headless.listModels();
-      }
-      if (!rawModels && this.backends.zcode) {
-        const av = await this.backends.zcode.available();
+        const av = await client.available();
         if (av.ok) {
-          resolvedBackend = 'zcode';
-          rawModels = await this.backends.zcode.listModels();
+          resolvedBackend = kind;
+          rawModels = await client.listModels();
+          break;
         }
       }
     }
@@ -454,59 +477,60 @@ export class SubagentManager {
     };
   }
 
-  async _selectBackend(requested = this.defaultBackend) {
-    const mode = requested || 'auto';
-    if (mode === 'web') {
-      const web = this.backends.web;
-      if (!web) throw new Error('Web backend is not configured');
-      const av = await web.available();
-      if (!av.ok) {
-        const hint = av.reachable && !av.authenticated
-          ? `dsh web is running at ${av.url} but unauthenticated. Ask the user for the launch URL and call dsh_connect.`
-          : av.reason || 'dsh web is unavailable';
-        throw new Error(hint);
+  async _selectBackend(requested, { allowFallback = false } = {}) {
+    const mode = requested || this._getEffectiveDefaultBackend() || 'auto';
+    if (!allowFallback && mode !== 'auto') {
+      if (mode === 'web') {
+        const web = this.backends.web;
+        if (!web) throw new Error('Web backend is not configured');
+        const av = await web.available();
+        if (!av.ok) {
+          const hint = av.reachable && !av.authenticated
+            ? `dsh web is running at ${av.url} but unauthenticated. Ask the user for the launch URL and call dsh_connect.`
+            : av.reason || 'dsh web is unavailable';
+          throw new Error(hint);
+        }
+        return { client: web, kind: 'web', notice: null };
       }
-      return { client: web, kind: 'web', notice: null };
-    }
-    if (mode === 'headless') {
-      const hl = this.backends.headless;
-      if (!hl) throw new Error('Headless backend is not configured');
-      const av = await hl.available();
-      if (!av.ok) throw new Error(av.reason || 'dsh headless is unavailable');
-      return { client: hl, kind: 'headless', notice: null };
-    }
-    if (mode === 'zcode') {
-      const zc = this.backends.zcode;
-      if (!zc) throw new Error('ZCode backend is not configured');
-      const av = await zc.available();
-      if (!av.ok) throw new Error(av.reason || 'zcode backend is unavailable');
-      return { client: zc, kind: 'zcode', notice: null };
-    }
-    // auto
-    const web = this.backends.web;
-    let webAv = null;
-    if (web) {
-      webAv = await web.available();
-      if (webAv.ok) return { client: web, kind: 'web', notice: null };
-    }
-    const hl = this.backends.headless;
-    if (hl) {
-      const hlAv = await hl.available();
-      if (hlAv.ok) {
-        const notice = webAv?.reachable && !webAv?.authenticated
-          ? `Fell back to headless: dsh web at ${webAv.url} is unauthenticated (call dsh_connect with launchUrl for live Web UI).`
-          : `Fell back to headless (${webAv?.reason || 'web unavailable'}).`;
-        return { client: hl, kind: 'headless', notice };
+      if (mode === 'headless') {
+        const hl = this.backends.headless;
+        if (!hl) throw new Error('Headless backend is not configured');
+        const av = await hl.available();
+        if (!av.ok) throw new Error(av.reason || 'dsh headless is unavailable');
+        return { client: hl, kind: 'headless', notice: null };
+      }
+      if (mode === 'zcode') {
+        const zc = this.backends.zcode;
+        if (!zc) throw new Error('ZCode backend is not configured');
+        const av = await zc.available();
+        if (!av.ok) throw new Error(av.reason || 'zcode backend is unavailable');
+        return { client: zc, kind: 'zcode', notice: null };
       }
     }
-    const zc = this.backends.zcode;
-    if (zc) {
-      const zcAv = await zc.available();
-      if (zcAv.ok) {
-        return { client: zc, kind: 'zcode', notice: `Fell back to zcode (${webAv?.reason || 'dsh unavailable'}).` };
+
+    const order = mode === 'zcode'
+      ? ['zcode', 'web', 'headless']
+      : mode === 'headless'
+        ? ['headless', 'web', 'zcode']
+        : ['web', 'headless', 'zcode'];
+    const primaryKind = order[0];
+    let primaryAv = null;
+
+    for (let i = 0; i < order.length; i += 1) {
+      const kind = order[i];
+      const client = this.backends[kind];
+      if (!client) continue;
+      const av = await client.available();
+      if (i === 0) primaryAv = av;
+      if (av.ok) {
+        if (i === 0) return { client, kind, notice: null };
+        const notice = primaryKind === 'web' && primaryAv?.reachable && !primaryAv?.authenticated
+          ? `Fell back to ${kind}: dsh web at ${primaryAv.url} is unauthenticated (call dsh_connect with launchUrl for live Web UI).`
+          : `Fell back to ${kind} (${primaryKind} unavailable: ${primaryAv?.reason || 'not configured'}).`;
+        return { client, kind, notice };
       }
     }
-    throw new Error(`No dsh backend available. Web: ${webAv?.reason || 'n/a'}`);
+    throw new Error(`No backend available. Primary (${primaryKind}): ${primaryAv?.reason || 'n/a'}`);
   }
 
   _resolveAgent(idOrName) {
@@ -538,7 +562,7 @@ export class SubagentManager {
     model,
     reasoningEffort,
     agentPreset,
-    backend = this.defaultBackend,
+    backend,
     permissionMode,
     approvalPolicy,
     addDirs,
@@ -562,7 +586,9 @@ export class SubagentManager {
       throw new Error(`An active subagent named "${agentName}" (${existingActive.agentId}) is already running`);
     }
 
-    const { client, kind, notice } = await this._selectBackend(backend);
+    const requestedBackend = backend !== undefined ? backend : this._getEffectiveDefaultBackend();
+    const allowFallback = backend === undefined || backend === 'auto';
+    const { client, kind, notice } = await this._selectBackend(requestedBackend, { allowFallback });
     const warnings = [];
     if (notice) warnings.push(notice);
 

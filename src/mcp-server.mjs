@@ -61,6 +61,7 @@ export const TOOLS = [
         defaultModel: { type: 'string', description: 'Default model key in "provider/model" form' },
         allowAllModels: { type: 'boolean', description: 'If true, allow all dsh models instead of only enabledModels' },
         defaultTurnTimeoutSeconds: { type: 'number', description: 'Default per-turn execution timeout in seconds (0 = unlimited, default 0)' },
+        defaultBackend: { type: 'string', enum: ['auto', 'web', 'headless', 'zcode'], description: 'Default execution backend (auto, web, headless, zcode); falls back to backup backends automatically when unavailable' },
         reset: { type: 'boolean', description: 'Reset to plugin defaults (default opendesign/deepseek-v4.1-flash-eco; opendesign/deepseek-v4.1-flash + opendesign/deepseek-v4.1-flash-eco enabled, turnTimeout 0)' },
         backend: { type: 'string', enum: ['web', 'headless', 'zcode'], description: 'Optional backend override when loading catalog' },
       },
@@ -86,6 +87,7 @@ export const TOOLS = [
         defaultModel: { type: 'string' },
         allowAllModels: { type: 'boolean' },
         defaultTurnTimeoutSeconds: { type: 'number' },
+        defaultBackend: { type: 'string', enum: ['auto', 'web', 'headless', 'zcode'] },
         reset: { type: 'boolean' },
         backend: { type: 'string', enum: ['web', 'headless', 'zcode'] },
       },
@@ -361,7 +363,8 @@ export function createMcpServer({ manager = createDefaultManager(), notify, excl
           args.enabledModels !== undefined ||
           args.defaultModel !== undefined ||
           args.allowAllModels !== undefined ||
-          args.defaultTurnTimeoutSeconds !== undefined
+          args.defaultTurnTimeoutSeconds !== undefined ||
+          args.defaultBackend !== undefined
         ) {
           await manager.setModelConfig(args);
         }

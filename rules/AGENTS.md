@@ -17,8 +17,10 @@ Otherwise use Antigravity's native subagents.
 - Strongly recommend `reasoningEffort: "max"` for problem-solving and coding with either `opendesign/deepseek-v4.1-flash` or `opendesign/deepseek-v4.1-flash-eco`. Only set `high`, `medium`, or `low` when the task explicitly does not require strong capability (for example lightweight `explorer`/`fast` lookups).
 
 ## Workflow
-1. `dsh_status` once per session (web vs headless; headless fallback is automatic).
-2. Pick a type (`list_types`; built-ins: `general`, `explorer`, `coder`, `reviewer`, `debugger`, `tester`, `planner`, `fast`) and optionally a model (`list_models`). By default only `opendesign/deepseek-v4.1-flash` and `opendesign/deepseek-v4.1-flash-eco` (default) are enabled, with `reasoningEffort` defaulting to `max`; use `configure_models` (or the "DSH Models" UI panel) to enable/disable models or change the default.
+1. `dsh_status` once per session to see `defaultBackend` (`zcode` / `auto` / `web` / `headless`) and backend availability.
+   - **Respect `defaultBackend`**: do NOT override `backend` on `invoke`/`batch_invoke` unless the user explicitly asks for a specific backend. The server tries `defaultBackend` first and automatically falls back to backup backends if unavailable.
+   - Only ask the user for a `dsh web` launch URL when `defaultBackend` is `web` (or `auto` with no other working backend) and `web` is unauthenticated; when `defaultBackend` is `zcode` and `zcode.ok` is true, dispatch directly without prompting for `dsh web` auth.
+2. Pick a type (`list_types`; built-ins: `general`, `explorer`, `coder`, `reviewer`, `debugger`, `tester`, `planner`, `fast`) and optionally a model (`list_models`). By default only `opendesign/deepseek-v4.1-flash` and `opendesign/deepseek-v4.1-flash-eco` (default) are enabled, with `reasoningEffort` defaulting to `max`; use `configure_models` (or the "DSH Models" UI panel) to enable/disable models, change the default model, or switch `defaultBackend`.
 3. `invoke` (async default; `mode:"sync"` for short tasks) or `batch_invoke` for N independent tasks.
 4. Give every subagent a self-contained prompt: goal, paths, constraints, expected concise output.
 5. **Share the returned `webUrl` with the user** so they can watch live.

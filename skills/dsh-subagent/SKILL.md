@@ -8,11 +8,12 @@ description: Run DeepSeek Harness (dsh) subagents from Antigravity via the dsh-s
 Tools (server `dsh-subagent`): `dsh_status`, `dsh_connect`, `list_models`, `configure_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `respond_interaction`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
 Every `agent` argument accepts an agentId or a unique name.
 
-## 1. Connect
-1. `dsh_status` → `{web:{ok,url}, headless:{ok,bin,version}, activeAgents}`.
-2. `web.ok` true: done; agents appear live in `dsh web` and results carry a `webUrl`.
-3. `dsh web` running but unauthenticated: ask the user for the launch URL printed by `dsh web` (contains a token), then `dsh_connect {launchUrl:"<url>"}`. Alternatively the user sets env `DSH_WEB_LAUNCH_URL` or `DSH_WEB_COOKIE` (also `DSH_WEB_URL`, default `http://127.0.0.1:3080`) before starting the plugin. Never bypass auth or read credential files.
-4. No web available: backend `auto` falls back to `dsh headless` (needs `dsh` on PATH or `DSH_BIN`). No live Web UI there. Force with `backend:"web"|"headless"` on `invoke` or env `DSH_BACKEND`.
+## 1. Connect & Default Backend
+1. `dsh_status` → `{web:{ok,url}, headless:{ok,bin,version}, zcode:{ok,cliPath,version}, defaultBackend, activeAgents}`.
+2. **Respect `defaultBackend`**: omit `backend` on `invoke`/`batch_invoke` unless the user explicitly asks to override it. The server uses `defaultBackend` (configured in the **DSH Models** UI / `configure_models {defaultBackend}` or `DSH_BACKEND` env) and automatically falls back to backup backends if unavailable.
+3. `defaultBackend === "zcode"` and `zcode.ok` is true: ready immediately (no extra auth needed; reuses local ZCode Desktop config). Do **not** try `headless` first or prompt for a `dsh web` launch URL.
+4. `web.ok` true: agents appear live in `dsh web` and results carry a `webUrl`.
+5. Only when `defaultBackend` is `web` (or `auto` intending live Web UI) and `dsh web` is running but unauthenticated: ask the user for the launch URL printed by `dsh web`, then `dsh_connect {launchUrl:"<url>"}`. Never bypass auth or read credential files.
 
 ## 2. Models & Allowlist Config
 - By default, only `opendesign/deepseek-v4.1-flash` and `opendesign/deepseek-v4.1-flash-eco` (**default model**) are enabled (saved in `~/.dsh-subagent/config.json`, or override via `DSH_ENABLED_MODELS`). The default `reasoningEffort` is **`max`**.

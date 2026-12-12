@@ -122,6 +122,17 @@ function render() {
   const enabledCount = allowAll ? allModels.length : enabledSet.size;
   const turnTimeoutSec = cfg.defaultTurnTimeoutSeconds ?? 0;
   const timeoutLabel = turnTimeoutSec > 0 ? `${turnTimeoutSec} 秒` : '不限时';
+  const defaultBackend = cfg.defaultBackend || payload.status?.defaultBackend || 'auto';
+  const backendLabels = {
+    zcode: 'ZCode',
+    auto: '自动 (Web → Headless → ZCode)',
+    web: 'DSH Web',
+    headless: 'DSH Headless',
+  };
+  const backendLabel = backendLabels[defaultBackend] || defaultBackend;
+  const zcodeTag = zcodeOk ? '在线' : '不可用';
+  const webTag = webOk ? '已连接' : (payload.status?.web?.reachable ? '未认证' : '未启动');
+  const hlTag = headlessOk ? '可用' : '不可用';
 
   const bannerHtml = state.banner
     ? `<div class="banner ${esc(state.banner.kind)}">${esc(state.banner.text)}</div>`
@@ -223,6 +234,20 @@ function render() {
           <input id="allowAllToggle" type="checkbox" ${allowAll ? 'checked' : ''} ${state.saving ? 'disabled' : ''} />
           <span>允许全部模型（不限制白名单）</span>
         </label>
+      </section>
+
+      <section class="card timeout-bar">
+        <div class="timeout-info">
+          <strong>默认后端：</strong>
+          <span>${esc(backendLabel)}</span>
+          <span class="muted">（优先走默认后端，不可用时自动切备用）</span>
+        </div>
+        <div class="timeout-controls">
+          <button type="button" class="btn btn-xs ${defaultBackend === 'zcode' ? 'btn-active' : 'btn-ghost'}" data-action="set-backend" data-backend="zcode" ${state.saving ? 'disabled' : ''}>ZCode (${esc(zcodeTag)})</button>
+          <button type="button" class="btn btn-xs ${defaultBackend === 'auto' ? 'btn-active' : 'btn-ghost'}" data-action="set-backend" data-backend="auto" ${state.saving ? 'disabled' : ''}>自动 (auto)</button>
+          <button type="button" class="btn btn-xs ${defaultBackend === 'web' ? 'btn-active' : 'btn-ghost'}" data-action="set-backend" data-backend="web" ${state.saving ? 'disabled' : ''}>DSH Web (${esc(webTag)})</button>
+          <button type="button" class="btn btn-xs ${defaultBackend === 'headless' ? 'btn-active' : 'btn-ghost'}" data-action="set-backend" data-backend="headless" ${state.saving ? 'disabled' : ''}>DSH Headless (${esc(hlTag)})</button>
+        </div>
       </section>
 
       <section class="card timeout-bar">
@@ -379,6 +404,19 @@ rootEl?.addEventListener('click', async (ev) => {
     await saveConfig(
       { enabledModels: [...nextSet], defaultModel: cfg.defaultModel, allowAllModels: false },
       `已全选 ${provider} 模型`,
+    );
+  } else if (action === 'set-backend') {
+    const nextBackend = btn.dataset.backend;
+    if (!nextBackend) return;
+    await saveConfig(
+      {
+        enabledModels: cfg.enabledModels,
+        defaultModel: cfg.defaultModel,
+        allowAllModels: cfg.allowAllModels,
+        defaultTurnTimeoutSeconds: cfg.defaultTurnTimeoutSeconds ?? 0,
+        defaultBackend: nextBackend,
+      },
+      `默认后端已切换为 ${nextBackend}（不可用时将自动回退备用后端）`,
     );
   } else if (action === 'set-timeout') {
     const sec = Number(btn.dataset.sec || 0);

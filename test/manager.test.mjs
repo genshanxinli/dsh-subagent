@@ -801,3 +801,31 @@ test('zcode backend: defaultBackend=zcode routes status, listModels, invoke, ste
   assert.equal(steered.ok, true);
   assert.match(steered.finalText, /new direction/);
 });
+
+test('defaultBackend config persists in config.json and falls back to backup backend when unavailable', async () => {
+  const cfgHome = path.join(tmp, 'default-backend-cfg');
+  const zcodeOk = makeMockBackend('zcode', { ok: true, delayMs: 10 });
+  const webOk = makeMockBackend('web', { ok: true, delayMs: 10 });
+  const hlOk = makeMockBackend('headless', { ok: true, delayMs: 10 });
+
+  const mgr1 = new SubagentManager({ home: cfgHome, defaultBackend: 'auto', backends: { web: webOk, headless: hlOk, zcode: zcodeOk } });
+  const saved = await mgr1.setModelConfig({ defaultBackend: 'zcode' });
+  assert.equal(saved.config.defaultBackend, 'zcode');
+  assert.equal((await mgr1.status()).defaultBackend, 'zcode');
+
+  // Persists across instances and routes default invoke to zcode
+  const mgr2 = new SubagentManager({ home: cfgHome, defaultBackend: 'auto', backends: { web: webOk, headless: hlOk, zcode: zcodeOk } });
+  assert.equal((await mgr2.status()).defaultBackend, 'zcode');
+  const a1 = await mgr2.invoke({ prompt: 'use persisted default', mode: 'sync' });
+  assert.equal(a1.backend, 'zcode');
+
+  // When persisted defaultBackend (zcode) is unavailable, implicit invoke falls back to backup (web) with notice
+  const zcodeDown = makeMockBackend('zcode', { ok: false, reason: 'zcode desktop not running' });
+  const mgr3 = new SubagentManager({ home: cfgHome, defaultBackend: 'auto', backends: { web: webOk, headless: hlOk, zcode: zcodeDown } });
+  const a2 = await mgr3.invoke({ prompt: 'fallback test', mode: 'sync' });
+  assert.equal(a2.backend, 'web');
+  assert.ok(a2.warnings.some((w) => w.includes('Fell back to web') && w.includes('zcode')));
+
+  // Explicit backend='zcode' still fails fast without fallback
+  await assert.rejects(() => mgr3.invoke({ prompt: 'strict zcode', backend: 'zcode' }), /zcode unavailable/);
+});

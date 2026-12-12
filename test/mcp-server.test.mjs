@@ -192,4 +192,6 @@ test('zcode backend is exposed across MCP backend enums', () => {
   assert.ok(byName.get('app_save_model_config').inputSchema.properties.backend.enum.includes('zcode'));
   assert.ok(byName.get('invoke').inputSchema.properties.backend.enum.includes('zcode'));
   assert.ok(byName.get('batch_invoke').inputSchema.properties.tasks.items.properties.backend.enum.includes('zcode'));
+  assert.deepEqual(byName.get('configure_models').inputSchema.properties.defaultBackend.enum, ['auto', 'web', 'headless', 'zcode']);
+  assert.deepEqual(byName.get('app_save_model_config').inputSchema.properties.defaultBackend.enum, ['auto', 'web', 'headless', 'zcode']);
 });
