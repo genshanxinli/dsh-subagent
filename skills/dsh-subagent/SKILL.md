@@ -15,10 +15,11 @@ Every `agent` argument accepts an agentId or a unique name.
 4. No web available: backend `auto` falls back to `dsh headless` (needs `dsh` on PATH or `DSH_BIN`). No live Web UI there. Force with `backend:"web"|"headless"` on `invoke` or env `DSH_BACKEND`.
 
 ## 2. Models & Allowlist Config
-- By default, only `opendesign/deepseek-v4.1-flash` (default) and `opendesign/deepseek-v4.1-flash-eco` are enabled (saved in `~/.dsh-subagent/config.json`, or override via `DSH_ENABLED_MODELS`).
+- By default, only `opendesign/deepseek-v4.1-flash` and `opendesign/deepseek-v4.1-flash-eco` (**default model**) are enabled (saved in `~/.dsh-subagent/config.json`, or override via `DSH_ENABLED_MODELS`). The default `reasoningEffort` is **`max`**.
+- **Strongly recommended:** set `reasoningEffort: "max"` for problem-solving and coding tasks with either `deepseek-v4.1-flash` or `deepseek-v4.1-flash-eco`. Only use `high`, `medium`, or `low` when the task explicitly does not require strong capability (for example lightweight lookups).
 - `list_models {backend?, includeDisabled?}` → returns enabled models by default; pass `includeDisabled: true` to view the full `dsh` catalog.
 - `configure_models` → opens the interactive **DSH Models** MCP App UI (also in the sidebar / side-pane "+" menu) to check/uncheck enabled models, toggle `allowAllModels`, pick `defaultModel`, or `reset: true` back to the 2 default models.
-- Pass `provider`, `model`, `reasoningEffort` (`low|medium|high|max`) to `invoke`/`batch_invoke`/`define_type`. Disabled models are rejected unless enabled in config.
+- Pass `provider`, `model`, `reasoningEffort` (`low|medium|high|max`, default `max`) to `invoke`/`batch_invoke`/`define_type`. Disabled models are rejected unless enabled in config.
 - Mid-session: `manage_subagents {action:"set_model", agent, provider?, model?, reasoningEffort?}`. Headless applies it next turn. Side effect: on the web backend, selecting a model may also change the user's `dsh web` default selection; mention it if relevant.
 
 ## 3. Types

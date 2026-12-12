@@ -4,6 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { SubagentManager } from '../src/subagent-manager.mjs';
+import { DEFAULT_REASONING_EFFORT } from '../src/presets.mjs';
 import { WorktreeManager, git } from '../src/worktree-manager.mjs';
 
 function makeMockBackend(kind, { ok = true, reachable = false, authenticated = false, url = 'http://127.0.0.1:3080', delayMs = 20 } = {}) {
@@ -242,7 +243,7 @@ test('model allowlist: defaults to flash + flash-eco, enforces on invoke/set_mod
 
   const cfg = await mgr.getModelConfig();
   assert.deepEqual(cfg.enabledModels, ['opendesign/deepseek-v4.1-flash', 'opendesign/deepseek-v4.1-flash-eco']);
-  assert.equal(cfg.defaultModel, 'opendesign/deepseek-v4.1-flash');
+  assert.equal(cfg.defaultModel, 'opendesign/deepseek-v4.1-flash-eco');
   assert.equal(cfg.allowAllModels, false);
 
   const listed = await mgr.listModels();
@@ -254,11 +255,11 @@ test('model allowlist: defaults to flash + flash-eco, enforces on invoke/set_mod
   assert.equal(fullListed.models.length, 2);
   assert.equal(fullListed.models.find((m) => m.model === 'deepseek-reasoner').enabled, false);
 
-  // Default invoke uses opendesign/deepseek-v4.1-flash
+  // Default invoke uses opendesign/deepseek-v4.1-flash-eco
   await mgr.invoke({ prompt: 'default model check', mode: 'sync' });
   const firstCreate = web.calls.find((c) => c.op === 'createSession');
   assert.equal(firstCreate.opts.provider, 'opendesign');
-  assert.equal(firstCreate.opts.model, 'deepseek-v4.1-flash');
+  assert.equal(firstCreate.opts.model, 'deepseek-v4.1-flash-eco');
 
   // Disabled model is rejected on invoke and set_model
   await assert.rejects(
@@ -286,7 +287,7 @@ test('model allowlist: defaults to flash + flash-eco, enforces on invoke/set_mod
   // Reset restores default 2 models
   const resetRes = await mgr2.setModelConfig({ reset: true });
   assert.deepEqual(resetRes.config.enabledModels, ['opendesign/deepseek-v4.1-flash', 'opendesign/deepseek-v4.1-flash-eco']);
-  assert.equal(resetRes.config.defaultModel, 'opendesign/deepseek-v4.1-flash');
+  assert.equal(resetRes.config.defaultModel, 'opendesign/deepseek-v4.1-flash-eco');
   assert.equal(resetRes.config.defaultTurnTimeoutSeconds, 0);
 });
 
@@ -683,11 +684,11 @@ test('agentPreset: defaults to worker with layered reasoningEffort, explicit arg
 
   const creates = web.calls.filter((c) => c.op === 'createSession').map((c) => c.opts);
   assert.equal(creates[0].agentPreset, 'worker');
-  assert.equal(creates[0].reasoningEffort, undefined);
+  assert.equal(creates[0].reasoningEffort, 'max');
   assert.equal(creates[1].agentPreset, 'worker');
   assert.equal(creates[1].reasoningEffort, 'low');
   assert.equal(creates[2].agentPreset, 'worker');
-  assert.equal(creates[2].reasoningEffort, 'high');
+  assert.equal(creates[2].reasoningEffort, 'max');
   assert.equal(creates[3].agentPreset, 'worker');
   assert.equal(creates[3].reasoningEffort, 'low');
 
@@ -702,6 +703,21 @@ test('agentPreset: defaults to worker with layered reasoningEffort, explicit arg
 
   await mgr.invoke({ prompt: 'opt-out2', type: 'general', agentPreset: 'default', mode: 'sync' });
   assert.equal(web.calls.filter((c) => c.op === 'createSession').at(-1).opts.agentPreset, undefined);
+});
+
+test('reasoningEffort falls back to DEFAULT_REASONING_EFFORT when type and preset omit it', async () => {
+  assert.equal(DEFAULT_REASONING_EFFORT, 'max');
+  const web = makeMockBackend('web', { delayMs: 10 });
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  await mgr.defineType({
+    name: 'plain',
+    description: 'Custom type without reasoningEffort',
+    systemPrompt: 'Do the task.',
+  });
+  await mgr.invoke({ prompt: 'fallback effort', type: 'plain', mode: 'sync' });
+  const opts = web.calls.filter((c) => c.op === 'createSession').at(-1).opts;
+  assert.equal(opts.reasoningEffort, 'max');
 });
 
 test('define_type persists a custom agentPreset and reuses it on invoke', async () => {

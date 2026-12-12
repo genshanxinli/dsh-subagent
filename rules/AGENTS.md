@@ -12,9 +12,13 @@ Full runbook: skill `dsh-subagent`.
 
 Otherwise use Antigravity's native subagents.
 
+## Model & reasoning defaults
+- Default model: `opendesign/deepseek-v4.1-flash-eco`; default `reasoningEffort`: `max`.
+- Strongly recommend `reasoningEffort: "max"` for problem-solving and coding with either `opendesign/deepseek-v4.1-flash` or `opendesign/deepseek-v4.1-flash-eco`. Only set `high`, `medium`, or `low` when the task explicitly does not require strong capability (for example lightweight `explorer`/`fast` lookups).
+
 ## Workflow
 1. `dsh_status` once per session (web vs headless; headless fallback is automatic).
-2. Pick a type (`list_types`; built-ins: `general`, `explorer`, `coder`, `reviewer`, `debugger`, `tester`, `planner`, `fast`) and optionally a model (`list_models`). By default only `opendesign/deepseek-v4.1-flash` (default) and `opendesign/deepseek-v4.1-flash-eco` are enabled; use `configure_models` (or the "DSH Models" UI panel) to enable/disable models or change the default.
+2. Pick a type (`list_types`; built-ins: `general`, `explorer`, `coder`, `reviewer`, `debugger`, `tester`, `planner`, `fast`) and optionally a model (`list_models`). By default only `opendesign/deepseek-v4.1-flash` and `opendesign/deepseek-v4.1-flash-eco` (default) are enabled, with `reasoningEffort` defaulting to `max`; use `configure_models` (or the "DSH Models" UI panel) to enable/disable models or change the default.
 3. `invoke` (async default; `mode:"sync"` for short tasks) or `batch_invoke` for N independent tasks.
 4. Give every subagent a self-contained prompt: goal, paths, constraints, expected concise output.
 5. **Share the returned `webUrl` with the user** so they can watch live.

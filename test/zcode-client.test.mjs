@@ -301,6 +301,17 @@ test('parseZcodeProviderModels extracts models and normalizes custom:opendesign'
   assert.deepEqual(parseZcodeProviderModels('/nonexistent/provider_config.json'), []);
 });
 
+test('listModels fallback exposes opendesign flash models with max reasoning effort', async () => {
+  const c = new ZcodeAppServerClient({
+    cliPath: fakeCli,
+    builtinConfigPath: fakeBuiltinCfg,
+    personalConfigPath: path.join(tmp, 'missing-provider-config.json'),
+  });
+  const models = await c.listModels();
+  assert.deepEqual(models.map((m) => m.model), ['deepseek-v4.1-flash', 'deepseek-v4.1-flash-eco']);
+  for (const m of models) assert.ok(m.reasoningEfforts.includes('max'), `${m.model} missing max`);
+});
+
 test('resolveZcodeCli respects preferredPath and available() reports status', async () => {
   assert.equal(resolveZcodeCli(fakeCli), fakeCli);
   const c = mkClient();

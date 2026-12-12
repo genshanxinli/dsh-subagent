@@ -23,7 +23,7 @@
 3. web 不可用时 `DSH_BACKEND=auto` 自动使用 `dsh headless`（无 Web UI）。
 
 ## 模型白名单与可视化配置页面（DSH Models）
-- 默认**仅启用** `opendesign/deepseek-v4.1-flash`（默认模型）和 `opendesign/deepseek-v4.1-flash-eco`，避免意外调用高价模型。
+- 默认**仅启用** `opendesign/deepseek-v4.1-flash` 和 `opendesign/deepseek-v4.1-flash-eco`（**默认模型**），避免意外调用高价模型。默认 `reasoningEffort` 为 `max`；求解与编码任务强烈建议使用 `max`，仅在明确不需要强能力时使用 `high`、`medium` 或 `low`。
 - 可通过以下任一方式随时勾选启用更多模型或修改默认模型（配置持久化至 `~/.dsh-subagent/config.json`）：
   1. 在 Antigravity 左侧边栏或辅助栏 `+` 菜单打开 **DSH Models** 交互式勾选界面（或在对话中调用 `configure_models`）；
   2. 直接让 agent 调用 `configure_models`（如 `enabledModels`、`defaultModel`、`allowAllModels`、`reset: true`）。

@@ -68,7 +68,7 @@ test('createMcpServer handles initialize, tools/list, tools/call, and progress n
       jsonrpc: '2.0', id: 23, method: 'tools/call',
       params: { name: 'configure_models', arguments: {} },
     });
-    assert.equal(cfgCall.result.structuredContent.config.defaultModel, 'opendesign/deepseek-v4.1-flash');
+    assert.equal(cfgCall.result.structuredContent.config.defaultModel, 'opendesign/deepseek-v4.1-flash-eco');
     assert.equal(cfgCall.result.structuredContent.config.defaultTurnTimeoutSeconds, 0);
     assert.equal(cfgCall.result.structuredContent.models.length, 1);
 

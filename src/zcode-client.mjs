@@ -269,8 +269,8 @@ export class ZcodeAppServerClient {
     const models = parseZcodeProviderModels(personalCfg);
     if (models.length > 0) return models;
     return [
-      { provider: 'opendesign', zcodeProvider: 'custom:opendesign', model: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash', reasoningEfforts: ['off', 'low', 'medium', 'high'] },
-      { provider: 'opendesign', zcodeProvider: 'custom:opendesign', model: 'deepseek-v4.1-flash-eco', name: 'deepseek-v4.1-flash-eco', reasoningEfforts: ['off', 'low', 'medium', 'high'] },
+      { provider: 'opendesign', zcodeProvider: 'custom:opendesign', model: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash', reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'] },
+      { provider: 'opendesign', zcodeProvider: 'custom:opendesign', model: 'deepseek-v4.1-flash-eco', name: 'deepseek-v4.1-flash-eco', reasoningEfforts: ['off', 'low', 'medium', 'high', 'max'] },
     ];
   }
 

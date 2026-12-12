@@ -5,7 +5,11 @@ export const DEFAULT_ENABLED_MODELS = [
   'opendesign/deepseek-v4.1-flash-eco',
 ];
 
-export const DEFAULT_MODEL = 'opendesign/deepseek-v4.1-flash';
+export const DEFAULT_MODEL = 'opendesign/deepseek-v4.1-flash-eco';
+
+// Strong default reasoning effort: problem-solving/coding tasks should use the
+// strongest level unless the caller explicitly needs a lighter one.
+export const DEFAULT_REASONING_EFFORT = 'max';
 
 export const DEFAULT_PERMISSION_MODE = 'danger-full-access';
 
@@ -33,6 +37,7 @@ const BASE_BUILTIN_PRESETS = [
     isolation: 'none',
     readOnly: false,
     agentPreset: 'worker',
+    reasoningEffort: 'max',
     builtIn: true,
   },
   {
@@ -56,7 +61,7 @@ const BASE_BUILTIN_PRESETS = [
     isolation: 'worktree',
     readOnly: false,
     agentPreset: 'worker',
-    reasoningEffort: 'high',
+    reasoningEffort: 'max',
     builtIn: true,
   },
   {
@@ -68,7 +73,7 @@ const BASE_BUILTIN_PRESETS = [
     isolation: 'none',
     readOnly: true,
     agentPreset: 'worker',
-    reasoningEffort: 'high',
+    reasoningEffort: 'max',
     builtIn: true,
   },
   {
@@ -80,7 +85,7 @@ const BASE_BUILTIN_PRESETS = [
     isolation: 'none',
     readOnly: false,
     agentPreset: 'worker',
-    reasoningEffort: 'high',
+    reasoningEffort: 'max',
     builtIn: true,
   },
   {
@@ -92,7 +97,7 @@ const BASE_BUILTIN_PRESETS = [
     isolation: 'none',
     readOnly: false,
     agentPreset: 'worker',
-    reasoningEffort: 'high',
+    reasoningEffort: 'max',
     builtIn: true,
   },
   {
@@ -104,7 +109,7 @@ const BASE_BUILTIN_PRESETS = [
     isolation: 'none',
     readOnly: true,
     agentPreset: 'worker',
-    reasoningEffort: 'high',
+    reasoningEffort: 'max',
     builtIn: true,
   },
   {

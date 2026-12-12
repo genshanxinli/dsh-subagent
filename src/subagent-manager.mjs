@@ -12,6 +12,7 @@ import {
   DEFAULT_ENABLED_MODELS,
   DEFAULT_MODEL,
   DEFAULT_PERMISSION_MODE,
+  DEFAULT_REASONING_EFFORT,
 } from './presets.mjs';
 import { NotAGitRepoError, git } from './worktree-manager.mjs';
 
@@ -607,7 +608,7 @@ export class SubagentManager {
     const explicitModel = Boolean(model);
     let effModel = model || preset.model;
     let effProvider = provider || preset.provider;
-    const effEffort = reasoningEffort || preset.reasoningEffort;
+    const effEffort = reasoningEffort || preset.reasoningEffort || DEFAULT_REASONING_EFFORT;
 
     if (!effModel && !cfg.allowAllModels && cfg.defaultModel) {
       const parsed = parseModelKey(cfg.defaultModel);
