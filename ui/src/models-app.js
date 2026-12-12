@@ -107,11 +107,17 @@ function render() {
   const groups = groupByProvider(filtered);
   const webOk = payload.status?.web?.ok;
   const headlessOk = payload.status?.headless?.ok;
-  const backendBadge = payload.backend === 'web'
-    ? `<span class="badge ok">dsh web 已连接</span>`
-    : headlessOk
-      ? `<span class="badge warn">${webOk === false && payload.status?.web?.reachable ? 'dsh web 未认证 · 当前使用 headless' : '当前使用 headless'}</span>`
-      : `<span class="badge err">后端不可用</span>`;
+  const zcodeOk = payload.status?.zcode?.ok;
+  const zcodeVer = payload.status?.zcode?.version ? ` v${payload.status.zcode.version}` : '';
+  const backendBadge = payload.backend === 'zcode'
+    ? `<span class="badge ok">ZCode 已连接${esc(zcodeVer)}</span>`
+    : payload.backend === 'web'
+      ? `<span class="badge ok">dsh web 已连接</span>`
+      : payload.status?.defaultBackend === 'zcode' && zcodeOk
+        ? `<span class="badge ok">ZCode 已连接${esc(zcodeVer)}</span>`
+        : headlessOk
+          ? `<span class="badge warn">${webOk === false && payload.status?.web?.reachable ? 'dsh web 未认证 · 当前使用 headless' : '当前使用 headless'}</span>`
+          : `<span class="badge err">后端不可用</span>`;
 
   const enabledCount = allowAll ? allModels.length : enabledSet.size;
   const turnTimeoutSec = cfg.defaultTurnTimeoutSeconds ?? 0;

@@ -301,6 +301,56 @@ test('parseZcodeProviderModels extracts models and normalizes custom:opendesign'
   assert.deepEqual(parseZcodeProviderModels('/nonexistent/provider_config.json'), []);
 });
 
+test('parseZcodeProviderModels supports ZCode v2 providerConfigRules and manualProviderModelRules', () => {
+  const v2Path = path.join(tmp, 'provider_config_v2.json');
+  fs.writeFileSync(
+    v2Path,
+    JSON.stringify({
+      schemaVersion: 2,
+      config: {
+        providerConfigRules: {
+          providerRules: [
+            {
+              providerId: 'custom:opendesign',
+              providerName: 'OpenDesign',
+              enabled: true,
+              config: {
+                personalModelIds: ['deepseek-v4.1-flash', 'glm-5.4', 'disabled-model'],
+              },
+            },
+          ],
+        },
+        modelConfigRules: {
+          providerModelRules: [],
+          manualProviderModelRules: [
+            {
+              providerId: 'custom:opendesign',
+              modelId: 'deepseek-v4.1-flash',
+              config: {
+                enabled: true,
+                optionSpecs: {
+                  reasoningLevel: { values: ['off', 'low', 'medium', 'high', 'max'] },
+                },
+              },
+            },
+            {
+              providerId: 'custom:opendesign',
+              modelId: 'disabled-model',
+              config: { enabled: false },
+            },
+          ],
+        },
+      },
+    }),
+  );
+  const models = parseZcodeProviderModels(v2Path);
+  assert.deepEqual(
+    models.map((m) => `${m.provider}/${m.model}`),
+    ['opendesign/deepseek-v4.1-flash', 'opendesign/glm-5.4'],
+  );
+  assert.deepEqual(models[0].reasoningEfforts, ['off', 'low', 'medium', 'high', 'max']);
+});
+
 test('listModels fallback exposes opendesign flash models with max reasoning effort', async () => {
   const c = new ZcodeAppServerClient({
     cliPath: fakeCli,

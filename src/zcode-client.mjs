@@ -106,21 +106,60 @@ export function parseZcodeProviderModels(configPath) {
   const results = [];
   const seen = new Set();
 
-  const addModel = (providerId, m) => {
+  const addModel = (providerId, m, reasoningEfforts) => {
     const modelId = typeof m === 'string' ? m : (m?.id || m?.modelId);
     if (!modelId) return;
     const provider = mapProviderFromZcode(providerId) || 'zcode';
     const key = `${provider}/${modelId}`;
     if (seen.has(key)) return;
     seen.add(key);
+    const efforts = Array.isArray(reasoningEfforts) && reasoningEfforts.length > 0
+      ? reasoningEfforts
+      : ['off', 'low', 'medium', 'high'];
     results.push({
       provider,
       zcodeProvider: providerId || undefined,
       model: modelId,
       name: (typeof m === 'object' && m?.name) || modelId,
-      reasoningEfforts: ['off', 'low', 'medium', 'high'],
+      reasoningEfforts: efforts,
     });
   };
+
+  // ZCode v2 schema: config.providerConfigRules.providerRules + config.modelConfigRules.{manualProviderModelRules,providerModelRules}
+  const cfg = raw?.config && typeof raw.config === 'object' ? raw.config : raw;
+  const providerRules = cfg?.providerConfigRules?.providerRules;
+  const modelRules = [
+    ...(Array.isArray(cfg?.modelConfigRules?.manualProviderModelRules) ? cfg.modelConfigRules.manualProviderModelRules : []),
+    ...(Array.isArray(cfg?.modelConfigRules?.providerModelRules) ? cfg.modelConfigRules.providerModelRules : []),
+  ];
+  if (Array.isArray(providerRules) || modelRules.length > 0) {
+    const ruleByKey = new Map();
+    for (const r of modelRules) {
+      if (!r || typeof r !== 'object' || !r.modelId) continue;
+      const pid = r.providerId || 'zcode';
+      ruleByKey.set(`${pid}::${r.modelId}`, r);
+    }
+    if (Array.isArray(providerRules)) {
+      for (const pr of providerRules) {
+        if (!pr || pr.enabled === false) continue;
+        const pid = pr.providerId;
+        const ids = pr.config?.personalModelIds;
+        if (!Array.isArray(ids)) continue;
+        for (const modelId of ids) {
+          const rule = ruleByKey.get(`${pid}::${modelId}`);
+          if (rule?.config?.enabled === false) continue;
+          const efforts = rule?.config?.optionSpecs?.reasoningLevel?.values;
+          addModel(pid, modelId, efforts);
+        }
+      }
+    }
+    for (const r of modelRules) {
+      if (!r || !r.modelId || r.config?.enabled === false) continue;
+      const efforts = r.config?.optionSpecs?.reasoningLevel?.values;
+      addModel(r.providerId, r.modelId, efforts);
+    }
+    if (results.length > 0) return results;
+  }
 
   const walk = (node, currentProvider = null, depth = 0) => {
     if (!node || typeof node !== 'object' || depth > 7) return;
