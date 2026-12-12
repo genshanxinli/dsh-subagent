@@ -336,15 +336,17 @@ export class SubagentManager {
 
   async status() {
     await this.init();
-    const [web, headless] = await Promise.all([
+    const [web, headless, zcode] = await Promise.all([
       this.backends.web ? this.backends.web.available() : Promise.resolve({ ok: false, reason: 'not configured' }),
       this.backends.headless ? this.backends.headless.available() : Promise.resolve({ ok: false, reason: 'not configured' }),
+      this.backends.zcode ? this.backends.zcode.available() : Promise.resolve({ ok: false, reason: 'not configured' }),
     ]);
     const all = [...this._agents.values()].filter((a) => !a.archived);
     const activeAgents = all.filter((a) => a.state === 'running').length;
     return {
       web,
       headless,
+      zcode,
       activeAgents,
       totalAgents: all.length,
       defaultBackend: this.defaultBackend,
@@ -355,14 +357,19 @@ export class SubagentManager {
     await this.init();
     let resolvedBackend = null;
     let rawModels = null;
-    if (backend === 'web') {
+    const requested = backend || (this.defaultBackend === 'zcode' ? 'zcode' : undefined);
+    if (requested === 'web') {
       if (!this.backends.web) throw new Error('Web backend is not configured');
       resolvedBackend = 'web';
       rawModels = await this.backends.web.listModels();
-    } else if (backend === 'headless') {
+    } else if (requested === 'headless') {
       if (!this.backends.headless) throw new Error('Headless backend is not configured');
       resolvedBackend = 'headless';
       rawModels = await this.backends.headless.listModels();
+    } else if (requested === 'zcode') {
+      if (!this.backends.zcode) throw new Error('ZCode backend is not configured');
+      resolvedBackend = 'zcode';
+      rawModels = await this.backends.zcode.listModels();
     } else {
       if (this.backends.web) {
         const av = await this.backends.web.available();
@@ -374,6 +381,13 @@ export class SubagentManager {
       if (!rawModels && this.backends.headless) {
         resolvedBackend = 'headless';
         rawModels = await this.backends.headless.listModels();
+      }
+      if (!rawModels && this.backends.zcode) {
+        const av = await this.backends.zcode.available();
+        if (av.ok) {
+          resolvedBackend = 'zcode';
+          rawModels = await this.backends.zcode.listModels();
+        }
       }
     }
     if (!rawModels) throw new Error('No backend available to list models');
@@ -460,6 +474,13 @@ export class SubagentManager {
       if (!av.ok) throw new Error(av.reason || 'dsh headless is unavailable');
       return { client: hl, kind: 'headless', notice: null };
     }
+    if (mode === 'zcode') {
+      const zc = this.backends.zcode;
+      if (!zc) throw new Error('ZCode backend is not configured');
+      const av = await zc.available();
+      if (!av.ok) throw new Error(av.reason || 'zcode backend is unavailable');
+      return { client: zc, kind: 'zcode', notice: null };
+    }
     // auto
     const web = this.backends.web;
     let webAv = null;
@@ -475,6 +496,13 @@ export class SubagentManager {
           ? `Fell back to headless: dsh web at ${webAv.url} is unauthenticated (call dsh_connect with launchUrl for live Web UI).`
           : `Fell back to headless (${webAv?.reason || 'web unavailable'}).`;
         return { client: hl, kind: 'headless', notice };
+      }
+    }
+    const zc = this.backends.zcode;
+    if (zc) {
+      const zcAv = await zc.available();
+      if (zcAv.ok) {
+        return { client: zc, kind: 'zcode', notice: `Fell back to zcode (${webAv?.reason || 'dsh unavailable'}).` };
       }
     }
     throw new Error(`No dsh backend available. Web: ${webAv?.reason || 'n/a'}`);
@@ -1172,8 +1200,8 @@ export class SubagentManager {
 
     if (rec.state === 'running') {
       if (interrupt) {
-        if (rec.backend === 'headless') {
-          // Headless steer aborts current child and starts a new turn
+        if (rec.backend === 'headless' || rec.backend === 'zcode') {
+          // Abort current turn and start a new tracked turn
           const flag = this._activeTurns.get(rec.agentId);
           if (flag) {
             flag.superseded = true;

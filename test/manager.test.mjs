@@ -751,3 +751,37 @@ test('agentPreset: unknown-preset rejection retries once without it; other error
   const mgr2 = new SubagentManager({ home: tmp, backends: { web: web2 } });
   await assert.rejects(() => mgr2.invoke({ prompt: 'x' }), /unauthenticated/);
 });
+
+test('zcode backend: defaultBackend=zcode routes status, listModels, invoke, steer, set_model, worktree', async () => {
+  const zcode = makeMockBackend('zcode', { delayMs: 20 });
+  const web = makeMockBackend('web', { ok: false, reason: 'down' });
+  const headless = makeMockBackend('headless', { ok: false, reason: 'down' });
+  const mgr = new SubagentManager({
+    home: tmp,
+    defaultBackend: 'zcode',
+    backends: { web, headless, zcode },
+    worktrees: new WorktreeManager(),
+  });
+
+  const st = await mgr.status();
+  assert.equal(st.defaultBackend, 'zcode');
+  assert.equal(st.zcode.ok, true);
+
+  const listed = await mgr.listModels({ includeDisabled: true });
+  assert.equal(listed.backend, 'zcode');
+  assert.ok(listed.models.length >= 1);
+
+  const a = await mgr.invoke({ prompt: 'hello from zcode', mode: 'sync' });
+  assert.equal(a.backend, 'zcode');
+  assert.equal(a.state, 'done');
+  assert.match(a.finalText, /hello from zcode/);
+
+  // Interrupt steer on running zcode agent aborts + starts new tracked turn
+  const zcodeSlow = makeMockBackend('zcode', { delayMs: 120 });
+  const mgrSlow = new SubagentManager({ home: tmp, defaultBackend: 'zcode', backends: { zcode: zcodeSlow } });
+  const running = await mgrSlow.invoke({ prompt: 'slow task', mode: 'async' });
+  await new Promise((r) => setTimeout(r, 20));
+  const steered = await mgrSlow.sendMessage({ agent: running.agentId, message: 'new direction', interrupt: true, wait: true });
+  assert.equal(steered.ok, true);
+  assert.match(steered.finalText, /new direction/);
+});

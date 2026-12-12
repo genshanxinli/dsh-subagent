@@ -194,3 +194,23 @@ test('waitForTargets surfaces pendingInteractions and interactionError on input-
   assert.deepEqual(res2.done[0].pendingInteractions, []);
   assert.match(res2.done[0].interactionError, /interactions=none/);
 });
+
+test('resolveTargets labels zcode agents as kind=zcode and waitForTargets watches file updates', async () => {
+  const rec = { agentId: 'dsh-zc1', name: 'zc-worker', backend: 'zcode', sessionId: 'sess_zc1', state: 'running', updatedAt: 1 };
+  const home = await mkHome([rec]);
+  const targets = await resolveTargets({ home, agents: ['zc-worker'] });
+  assert.equal(targets.length, 1);
+  assert.equal(targets[0].kind, 'zcode');
+
+  setTimeout(async () => {
+    const updated = { ...rec, state: 'done', finalText: 'zcode complete', updatedAt: 2 };
+    const tmp = path.join(home, 'agents', 'dsh-zc1.json.tmp');
+    await fs.writeFile(tmp, JSON.stringify(updated), 'utf8');
+    await fs.rename(tmp, path.join(home, 'agents', 'dsh-zc1.json'));
+  }, 40);
+
+  const res = await waitForTargets({ home, agents: ['zc-worker'], mode: 'all', fallbackMs: 5000 });
+  assert.equal(res.timedOut, false);
+  assert.equal(res.done[0].state, 'done');
+  assert.equal(res.done[0].finalText, 'zcode complete');
+});

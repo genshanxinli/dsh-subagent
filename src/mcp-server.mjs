@@ -6,6 +6,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import DshWebClient from './dsh-web-client.mjs';
 import DshHeadlessClient from './dsh-headless-client.mjs';
+import ZcodeAppServerClient from './zcode-client.mjs';
 import { WorktreeManager } from './worktree-manager.mjs';
 import { SubagentManager } from './subagent-manager.mjs';
 
@@ -16,7 +17,7 @@ export const MCP_APP_MIME = 'text/html;profile=mcp-app';
 export const TOOLS = [
   {
     name: 'dsh_status',
-    description: 'Check availability and auth status of dsh web and dsh headless backends, plus active subagent count.',
+    description: 'Check availability and auth status of dsh web, dsh headless, and zcode backends, plus active subagent count.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -36,11 +37,11 @@ export const TOOLS = [
   },
   {
     name: 'list_models',
-    description: 'List available providers, models, and reasoningEfforts from dsh web or headless (filtered to enabled allowlist by default; pass includeDisabled:true for full catalog).',
+    description: 'List available providers, models, and reasoningEfforts from dsh web, headless, or zcode (filtered to enabled allowlist by default; pass includeDisabled:true for full catalog).',
     inputSchema: {
       type: 'object',
       properties: {
-        backend: { type: 'string', enum: ['web', 'headless'], description: 'Optional backend override' },
+        backend: { type: 'string', enum: ['web', 'headless', 'zcode'], description: 'Optional backend override' },
         includeDisabled: { type: 'boolean', description: 'Include models currently disabled by plugin config (default false)' },
       },
       additionalProperties: false,
@@ -61,7 +62,7 @@ export const TOOLS = [
         allowAllModels: { type: 'boolean', description: 'If true, allow all dsh models instead of only enabledModels' },
         defaultTurnTimeoutSeconds: { type: 'number', description: 'Default per-turn execution timeout in seconds (0 = unlimited, default 0)' },
         reset: { type: 'boolean', description: 'Reset to plugin defaults (opendesign/deepseek-v4.1-flash, opendesign/deepseek-v4.1-flash-eco, turnTimeout 0)' },
-        backend: { type: 'string', enum: ['web', 'headless'], description: 'Optional backend override when loading catalog' },
+        backend: { type: 'string', enum: ['web', 'headless', 'zcode'], description: 'Optional backend override when loading catalog' },
       },
       additionalProperties: false,
     },
@@ -86,7 +87,7 @@ export const TOOLS = [
         allowAllModels: { type: 'boolean' },
         defaultTurnTimeoutSeconds: { type: 'number' },
         reset: { type: 'boolean' },
-        backend: { type: 'string', enum: ['web', 'headless'] },
+        backend: { type: 'string', enum: ['web', 'headless', 'zcode'] },
       },
       additionalProperties: false,
     },
@@ -142,7 +143,7 @@ export const TOOLS = [
         model: { type: 'string' },
         reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'max'] },
         agentPreset: { type: 'string', description: 'dsh agent preset to run the session with (default "worker"; pass "" or "default" to omit)' },
-        backend: { type: 'string', enum: ['auto', 'web', 'headless'], description: 'auto prefers dsh web, falls back to headless' },
+        backend: { type: 'string', enum: ['auto', 'web', 'headless', 'zcode'], description: 'auto prefers dsh web, falls back to headless/zcode; or explicitly select web, headless, or zcode' },
         permissionMode: { type: 'string', description: 'Permission preset (default danger-full-access; options: danger-full-access, workspace-write, read-only, auto)' },
         approvalPolicy: { type: 'string', description: 'Approval policy for headless mode (default never)' },
         addDirs: { type: 'array', items: { type: 'string' } },
@@ -180,7 +181,7 @@ export const TOOLS = [
               model: { type: 'string' },
               reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'max'] },
               agentPreset: { type: 'string', description: 'Per-task dsh agent preset (default "worker"; pass "" to omit)' },
-              backend: { type: 'string', enum: ['auto', 'web', 'headless'] },
+              backend: { type: 'string', enum: ['auto', 'web', 'headless', 'zcode'] },
               permissionMode: { type: 'string', description: 'Permission preset (default danger-full-access)' },
               systemPrompt: { type: 'string' },
               turnTimeoutSeconds: { type: 'number', description: 'Max execution time per turn in seconds (0 = unlimited)' },
@@ -329,6 +330,7 @@ export function createDefaultManager({
     backends: {
       web: new DshWebClient({ authFile: path.join(home, 'auth.json') }),
       headless: new DshHeadlessClient({ home }),
+      zcode: new ZcodeAppServerClient(),
     },
     worktrees: new WorktreeManager(),
   });
@@ -517,7 +519,13 @@ function startStdio() {
   const notify = (method, params) => {
     send({ jsonrpc: '2.0', method, params });
   };
-  const server = createMcpServer({ notify });
+  const manager = createDefaultManager();
+  const server = createMcpServer({ manager, notify });
+  const cleanup = () => {
+    manager.backends?.zcode?.destroy?.().catch(() => {});
+  };
+  process.once('SIGINT', cleanup);
+  process.once('SIGTERM', cleanup);
 
   let buf = Buffer.alloc(0);
   const processBuffer = () => {
@@ -580,10 +588,15 @@ async function runCli(args) {
   }
   const [tool, rawJson] = args;
   const parsed = rawJson ? JSON.parse(rawJson) : {};
-  const server = createMcpServer();
-  const out = await server.callTool(tool, parsed);
-  const printable = out && out.__mcpResult ? (out.structuredContent ?? out) : out;
-  process.stdout.write(`${JSON.stringify(printable, null, 2)}\n`);
+  const manager = createDefaultManager();
+  const server = createMcpServer({ manager });
+  try {
+    const out = await server.callTool(tool, parsed);
+    const printable = out && out.__mcpResult ? (out.structuredContent ?? out) : out;
+    process.stdout.write(`${JSON.stringify(printable, null, 2)}\n`);
+  } finally {
+    await manager.backends?.zcode?.destroy?.().catch(() => {});
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -146,11 +146,17 @@ export async function resolveTargets({ home, agents = [], sessions = [] }) {
     targets.push(t);
   };
 
+  const kindOfRecord = (rec) => {
+    if (rec.backend === 'web' && rec.sessionId) return 'web';
+    if (rec.backend === 'zcode') return 'zcode';
+    return 'headless';
+  };
+
   for (const ref of agents) {
     const rec = byId.get(ref) || byName.get(ref);
     if (!rec) throw new Error(`Subagent not found: ${ref}`);
     addTarget({
-      kind: rec.backend === 'web' && rec.sessionId ? 'web' : 'headless',
+      kind: kindOfRecord(rec),
       agentId: rec.agentId,
       name: rec.name || rec.agentId,
       sessionId: rec.sessionId || null,
@@ -177,7 +183,7 @@ export async function resolveTargets({ home, agents = [], sessions = [] }) {
     for (const rec of records) {
       if (rec.state === 'running') {
         addTarget({
-          kind: rec.backend === 'web' && rec.sessionId ? 'web' : 'headless',
+          kind: kindOfRecord(rec),
           agentId: rec.agentId,
           name: rec.name || rec.agentId,
           sessionId: rec.sessionId || null,

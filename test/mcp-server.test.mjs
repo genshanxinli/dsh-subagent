@@ -184,3 +184,12 @@ test('agentPreset is exposed on define_type, invoke, and batch_invoke schemas', 
   assert.ok(byName.get('batch_invoke').inputSchema.properties.agentPreset);
   assert.ok(byName.get('batch_invoke').inputSchema.properties.tasks.items.properties.agentPreset);
 });
+
+test('zcode backend is exposed across MCP backend enums', () => {
+  const byName = new Map(TOOLS.map((t) => [t.name, t]));
+  assert.ok(byName.get('list_models').inputSchema.properties.backend.enum.includes('zcode'));
+  assert.ok(byName.get('configure_models').inputSchema.properties.backend.enum.includes('zcode'));
+  assert.ok(byName.get('app_save_model_config').inputSchema.properties.backend.enum.includes('zcode'));
+  assert.ok(byName.get('invoke').inputSchema.properties.backend.enum.includes('zcode'));
+  assert.ok(byName.get('batch_invoke').inputSchema.properties.tasks.items.properties.backend.enum.includes('zcode'));
+});
