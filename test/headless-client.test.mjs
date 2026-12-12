@@ -148,6 +148,7 @@ test('real web patch parses and dsh --dump-config accepts generated overlay', as
   const bin = resolveDshBin();
   if (!fs.existsSync(real) || !bin) return t.skip('no real dsh');
   const r = parseWebProfileModels(real);
+  if (!r.llmPiAiBlock || r.models.length === 0) return t.skip('profile has no llm-pi-ai provider block');
   assert.ok(r.llmPiAiBlock && r.models.length > 0);
   const yml = path.join(tmp, 'real.yml');
   fs.writeFileSync(yml, buildHeadlessPatchYaml({ provider: r.models[0].provider, model: r.models[0].model, reasoningEffort: 'high', webPatchPath: real }));

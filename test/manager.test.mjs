@@ -671,3 +671,83 @@ test('built-in presets include autonomous non-questioning guidance', async () =>
     assert.match(t.systemPrompt, /avoid calling ask_user_question/i, `preset ${t.name} missing autonomous guidance`);
   }
 });
+
+test('agentPreset: defaults to worker with layered reasoningEffort, explicit args override', async () => {
+  const web = makeMockBackend('web', { delayMs: 10 });
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  await mgr.invoke({ prompt: 'gen', type: 'general', mode: 'sync' });
+  await mgr.invoke({ prompt: 'exp', type: 'explorer', mode: 'sync' });
+  await mgr.invoke({ prompt: 'cod', type: 'coder', mode: 'sync' });
+  await mgr.invoke({ prompt: 'fast', type: 'fast', mode: 'sync' });
+
+  const creates = web.calls.filter((c) => c.op === 'createSession').map((c) => c.opts);
+  assert.equal(creates[0].agentPreset, 'worker');
+  assert.equal(creates[0].reasoningEffort, undefined);
+  assert.equal(creates[1].agentPreset, 'worker');
+  assert.equal(creates[1].reasoningEffort, 'low');
+  assert.equal(creates[2].agentPreset, 'worker');
+  assert.equal(creates[2].reasoningEffort, 'high');
+  assert.equal(creates[3].agentPreset, 'worker');
+  assert.equal(creates[3].reasoningEffort, 'low');
+
+  await mgr.invoke({ prompt: 'ovr', type: 'general', agentPreset: 'standard', reasoningEffort: 'max', mode: 'sync' });
+  const ovr = web.calls.filter((c) => c.op === 'createSession').at(-1).opts;
+  assert.equal(ovr.agentPreset, 'standard');
+  assert.equal(ovr.reasoningEffort, 'max');
+
+  await mgr.invoke({ prompt: 'opt-out', type: 'general', agentPreset: '', mode: 'sync' });
+  const off = web.calls.filter((c) => c.op === 'createSession').at(-1).opts;
+  assert.equal(off.agentPreset, undefined);
+
+  await mgr.invoke({ prompt: 'opt-out2', type: 'general', agentPreset: 'default', mode: 'sync' });
+  assert.equal(web.calls.filter((c) => c.op === 'createSession').at(-1).opts.agentPreset, undefined);
+});
+
+test('define_type persists a custom agentPreset and reuses it on invoke', async () => {
+  const web = makeMockBackend('web', { delayMs: 10 });
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+  await mgr.defineType({ name: 'auditor', description: 'Audit', systemPrompt: 'Audit it', agentPreset: 'standard' });
+
+  const mgr2 = new SubagentManager({ home: tmp, backends: { web } });
+  const listed = (await mgr2.listTypes()).find((t) => t.name === 'auditor');
+  assert.equal(listed.agentPreset, 'standard');
+
+  await mgr2.invoke({ prompt: 'audit', type: 'auditor', mode: 'sync' });
+  const opts = web.calls.filter((c) => c.op === 'createSession').at(-1).opts;
+  assert.equal(opts.agentPreset, 'standard');
+
+  await mgr2.invoke({ prompt: 'audit2', type: 'auditor', agentPreset: 'worker', mode: 'sync' });
+  assert.equal(web.calls.filter((c) => c.op === 'createSession').at(-1).opts.agentPreset, 'worker');
+});
+
+test('agentPreset: unknown-preset rejection retries once without it; other errors surface', async () => {
+  const base = makeMockBackend('web', { delayMs: 5 });
+  const web = {
+    ...base,
+    async createSession(opts) {
+      if (opts.agentPreset) {
+        base.calls.push({ op: 'createSession', opts });
+        const err = new Error('Unknown agent preset: worker');
+        err.code = 'agent-preset/not-found';
+        throw err;
+      }
+      return base.createSession({ ...opts, agentPreset: undefined });
+    },
+  };
+  const mgr = new SubagentManager({ home: tmp, backends: { web } });
+
+  const a = await mgr.invoke({ prompt: 'hi', mode: 'async' });
+  assert.equal(a.agentPreset, 'worker');
+  assert.ok(a.warnings.some((w) => /rejected agentPreset "worker"/.test(w)));
+  const attempts = web.calls.filter((c) => c.op === 'createSession');
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].opts.agentPreset, 'worker');
+  assert.equal(attempts[1].opts.agentPreset, undefined);
+  await mgr.wait({ agents: [a.agentId], mode: 'all', timeoutSeconds: 5 });
+
+  const authErr = Object.assign(new Error('unauthenticated'), { code: 'gateway/unauthorized' });
+  const web2 = { ...base, async createSession() { throw authErr; } };
+  const mgr2 = new SubagentManager({ home: tmp, backends: { web: web2 } });
+  await assert.rejects(() => mgr2.invoke({ prompt: 'x' }), /unauthenticated/);
+});

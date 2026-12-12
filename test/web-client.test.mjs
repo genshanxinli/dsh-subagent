@@ -707,3 +707,17 @@ test('buildQuestionAnswerBatch and normalizeApprovalDecision validate inputs str
   assert.equal(normalizeApprovalDecision(undefined, 'cancel'), 'cancelled');
   assert.throws(() => normalizeApprovalDecision('maybe'), /Invalid approval decision/);
 });
+
+test('createSession forwards agentPreset into session/create and omits it when not requested', async () => {
+  reset();
+  const c = mk({ cookie: `${COOKIE}=${COOKIE_VAL}` });
+  await c.createSession({ cwd: '/ws-known', agentPreset: 'worker' });
+  const withPreset = calls.find((x) => x.ep === 'session/create');
+  assert.equal(withPreset.args.request.agentPreset, 'worker');
+
+  reset();
+  await c.createSession({ cwd: '/ws-known' });
+  const without = calls.find((x) => x.ep === 'session/create');
+  assert.equal(without.args.request.agentPreset, undefined);
+  assert.equal('agentPreset' in without.args.request, false);
+});

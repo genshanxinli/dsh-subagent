@@ -176,3 +176,11 @@ test('--cli mode executes list_types cleanly', async () => {
   const types = JSON.parse(out);
   assert.ok(Array.isArray(types) && types.length >= 8);
 });
+
+test('agentPreset is exposed on define_type, invoke, and batch_invoke schemas', () => {
+  const byName = new Map(TOOLS.map((t) => [t.name, t]));
+  assert.ok(byName.get('define_type').inputSchema.properties.agentPreset);
+  assert.ok(byName.get('invoke').inputSchema.properties.agentPreset);
+  assert.ok(byName.get('batch_invoke').inputSchema.properties.agentPreset);
+  assert.ok(byName.get('batch_invoke').inputSchema.properties.tasks.items.properties.agentPreset);
+});

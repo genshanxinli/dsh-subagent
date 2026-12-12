@@ -9,6 +9,17 @@ export const DEFAULT_MODEL = 'opendesign/deepseek-v4.1-flash';
 
 export const DEFAULT_PERMISSION_MODE = 'danger-full-access';
 
+// Default dsh agent preset requested for every spawned session. Callers can
+// override per invoke (agentPreset) or per custom type (define_type).
+export const DEFAULT_AGENT_PRESET = 'worker';
+
+// Shared efficiency baseline appended to every role prompt, so each role gets
+// the same batching rules without repeating them in eight long prompts.
+export const EFFICIENCY_RULES =
+  'Efficiency rules: batch reads with read (>=150 lines per call), grep, and glob in parallel; never use sed, cat, head, tail, or awk to inspect files. Group multi-file edits into a single multi-hunk apply_patch. Chain independent shell steps with && or ; and pass timeoutMs: 120000 to test commands. Keep replies concise and structured, and never return an empty answer.';
+
+const withRules = (text) => `${text}\n\n${EFFICIENCY_RULES}`;
+
 export const AUTONOMOUS_SUBAGENT_GUIDANCE =
   'Work autonomously: avoid calling ask_user_question for routine implementation or confirmation decisions—choose sensible defaults, proceed, and note your assumptions in your final summary; only ask if genuinely blocked by ambiguous requirements or missing critical information.';
 
@@ -21,6 +32,7 @@ const BASE_BUILTIN_PRESETS = [
     permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: false,
+    agentPreset: 'worker',
     builtIn: true,
   },
   {
@@ -31,6 +43,8 @@ const BASE_BUILTIN_PRESETS = [
     permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: true,
+    agentPreset: 'worker',
+    reasoningEffort: 'low',
     builtIn: true,
   },
   {
@@ -41,6 +55,8 @@ const BASE_BUILTIN_PRESETS = [
     permissionMode: 'danger-full-access',
     isolation: 'worktree',
     readOnly: false,
+    agentPreset: 'worker',
+    reasoningEffort: 'high',
     builtIn: true,
   },
   {
@@ -51,6 +67,8 @@ const BASE_BUILTIN_PRESETS = [
     permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: true,
+    agentPreset: 'worker',
+    reasoningEffort: 'high',
     builtIn: true,
   },
   {
@@ -61,6 +79,8 @@ const BASE_BUILTIN_PRESETS = [
     permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: false,
+    agentPreset: 'worker',
+    reasoningEffort: 'high',
     builtIn: true,
   },
   {
@@ -71,6 +91,8 @@ const BASE_BUILTIN_PRESETS = [
     permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: false,
+    agentPreset: 'worker',
+    reasoningEffort: 'high',
     builtIn: true,
   },
   {
@@ -81,6 +103,8 @@ const BASE_BUILTIN_PRESETS = [
     permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: true,
+    agentPreset: 'worker',
+    reasoningEffort: 'high',
     builtIn: true,
   },
   {
@@ -94,13 +118,14 @@ const BASE_BUILTIN_PRESETS = [
     permissionMode: 'danger-full-access',
     isolation: 'none',
     readOnly: false,
+    agentPreset: 'worker',
     builtIn: true,
   },
 ];
 
 export const BUILTIN_PRESETS = BASE_BUILTIN_PRESETS.map((p) => ({
   ...p,
-  systemPrompt: `${p.systemPrompt} ${AUTONOMOUS_SUBAGENT_GUIDANCE}`,
+  systemPrompt: `${withRules(p.systemPrompt)}\n\n${AUTONOMOUS_SUBAGENT_GUIDANCE}`,
 }));
 
 export const BUILTIN_PRESET_MAP = new Map(BUILTIN_PRESETS.map((p) => [p.name, p]));

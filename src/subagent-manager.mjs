@@ -8,6 +8,7 @@ import path from 'node:path';
 import {
   BUILTIN_PRESET_MAP,
   BUILTIN_PRESETS,
+  DEFAULT_AGENT_PRESET,
   DEFAULT_ENABLED_MODELS,
   DEFAULT_MODEL,
   DEFAULT_PERMISSION_MODE,
@@ -16,6 +17,19 @@ import { NotAGitRepoError, git } from './worktree-manager.mjs';
 
 const TERMINAL_OR_READY = new Set(['done', 'idle', 'error', 'cancelled', 'input-required']);
 const MAX_EVENTS = 200;
+
+// Values that mean "do not request any agent preset" (sender explicitly opts out).
+const NO_AGENT_PRESET = new Set(['', 'default', 'none']);
+
+// Detect remote rejections caused by an unregistered/unsupported agent preset so
+// we can retry once without it instead of blocking dispatch on an old `dsh web`.
+const PRESET_ERROR_RE = /agent[- ]?preset|unknown preset|preset not found|invalid agentPreset|agent-preset\/not-found|agent-preset\/invalid/i;
+
+function isAgentPresetRejection(err) {
+  const code = String(err?.code || '');
+  if (code === 'agent-preset/not-found' || code === 'agent-preset/invalid') return true;
+  return PRESET_ERROR_RE.test(`${err?.message || ''} ${code}`);
+}
 
 function summarizePendingInteractions(pendingInteractions, interactionError) {
   if (Array.isArray(pendingInteractions) && pendingInteractions.length > 0) {
@@ -278,6 +292,7 @@ export class SubagentManager {
       ...(def.provider ? { provider: def.provider } : {}),
       ...(def.model ? { model: def.model } : {}),
       ...(def.reasoningEffort ? { reasoningEffort: def.reasoningEffort } : {}),
+      ...(def.agentPreset ? { agentPreset: def.agentPreset } : {}),
       ...(def.permissionMode ? { permissionMode: def.permissionMode } : {}),
       isolation: def.isolation || 'none',
       readOnly: Boolean(def.readOnly),
@@ -493,6 +508,7 @@ export class SubagentManager {
     provider,
     model,
     reasoningEffort,
+    agentPreset,
     backend = this.defaultBackend,
     permissionMode,
     approvalPolicy,
@@ -617,7 +633,28 @@ export class SubagentManager {
 
     const effPerm = permissionMode || preset.permissionMode || DEFAULT_PERMISSION_MODE;
     const effApproval = approvalPolicy || 'never';
-    let sessionRes = await client.createSession({
+
+    // Agent preset resolution: explicit argument > preset.agentPreset > worker default.
+    const requestedPreset = typeof agentPreset === 'string' ? agentPreset.trim() : agentPreset;
+    const effAgentPreset = NO_AGENT_PRESET.has(requestedPreset)
+      ? undefined
+      : (requestedPreset || preset.agentPreset || DEFAULT_AGENT_PRESET);
+
+    const createSession = async (opts) => {
+      const withPreset = { ...opts, ...(effAgentPreset ? { agentPreset: effAgentPreset } : {}) };
+      if (!effAgentPreset || kind !== 'web') return client.createSession(withPreset);
+      try {
+        return await client.createSession(withPreset);
+      } catch (e) {
+        if (!isAgentPresetRejection(e)) throw e;
+        warnings.push(
+          `dsh web rejected agentPreset "${effAgentPreset}" (${e.message}); retried without it. Update/restart dsh web to enable presets.`,
+        );
+        return client.createSession(opts);
+      }
+    };
+
+    let sessionRes = await createSession({
       cwd: effCwd,
       ...(worktreeInfo ? { autoWorkspace: false } : {}),
       provider: effProvider,
@@ -644,7 +681,7 @@ export class SubagentManager {
         });
         effCwd = worktreeInfo.path;
       }
-      sessionRes = await client.createSession({
+      sessionRes = await createSession({
         cwd: effCwd,
         ...(worktreeInfo ? { autoWorkspace: false } : {}),
         provider: effProvider,
@@ -677,6 +714,7 @@ export class SubagentManager {
       name: agentName,
       type: preset.name,
       backend: kind,
+      ...(effAgentPreset ? { agentPreset: effAgentPreset } : {}),
       sessionId: sessionRes.sessionId,
       webUrl: sessionRes.webUrl || null,
       cwd: effCwd,
@@ -714,6 +752,7 @@ export class SubagentManager {
       name: agentName,
       type: preset.name,
       backend: kind,
+      ...(effAgentPreset ? { agentPreset: effAgentPreset } : {}),
       state: rec.state,
       ...(rec.webUrl ? { webUrl: rec.webUrl } : {}),
       ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
@@ -957,12 +996,18 @@ export class SubagentManager {
     return rec;
   }
 
-  async batchInvoke({ tasks, mode = 'async', maxParallel = 6, waitMode = 'all', timeoutSeconds = 600, turnTimeoutSeconds } = {}) {
+  async batchInvoke({ tasks, mode = 'async', maxParallel = 6, waitMode = 'all', timeoutSeconds = 600, turnTimeoutSeconds, agentPreset } = {}) {
     await this.init();
     if (!Array.isArray(tasks) || tasks.length === 0) throw new Error('tasks must be a non-empty array');
 
     const settled = await runPool(tasks, maxParallel, (t) =>
-      this.invoke({ ...t, mode: 'async', turnTimeoutSeconds: t.turnTimeoutSeconds ?? turnTimeoutSeconds }),
+      this.invoke({
+        ...t,
+        // Per-task agentPreset wins; otherwise inherit the batch-level request.
+        ...(t.agentPreset === undefined && agentPreset !== undefined ? { agentPreset } : {}),
+        mode: 'async',
+        turnTimeoutSeconds: t.turnTimeoutSeconds ?? turnTimeoutSeconds,
+      }),
     );
     const agents = settled.map((r, i) =>
       r.ok ? r.value : { error: r.error, taskIndex: i, name: tasks[i]?.name },
@@ -1168,6 +1213,7 @@ export class SubagentManager {
       name: rec.name,
       type: rec.type,
       backend: rec.backend,
+      ...(rec.agentPreset ? { agentPreset: rec.agentPreset } : {}),
       state: rec.state,
       ...(rec.webUrl ? { webUrl: rec.webUrl } : {}),
       ...(rec.worktree ? { worktree: rec.worktree } : {}),
