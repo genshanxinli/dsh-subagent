@@ -65,15 +65,24 @@ export function parseModelKey(key) {
   return { provider: provider || undefined, model: model || undefined };
 }
 
-const VALID_DEFAULT_BACKENDS = new Set(['auto', 'web', 'headless', 'zcode']);
+const VALID_DEFAULT_BACKENDS = new Set(['auto', 'mcode', 'web', 'headless', 'zcode']);
 
 function parseDefaultBackend(val) {
   if (val === undefined || val === null || val === '') return undefined;
   const s = String(val).trim().toLowerCase();
   if (!VALID_DEFAULT_BACKENDS.has(s)) {
-    throw new Error(`defaultBackend must be one of: auto, web, headless, zcode (got "${val}")`);
+    throw new Error(`defaultBackend must be one of: auto, mcode, web, headless, zcode (got "${val}")`);
   }
   return s;
+}
+
+function parseOptionalBoolean(val) {
+  if (val === undefined || val === null || val === '') return undefined;
+  if (typeof val === 'boolean') return val;
+  const s = String(val).trim().toLowerCase();
+  if (s === '1' || s === 'true' || s === 'yes') return true;
+  if (s === '0' || s === 'false' || s === 'no') return false;
+  throw new Error(`allowBackendFallback must be a boolean (got "${val}")`);
 }
 
 function parseNonNegativeSeconds(val, fallback = 0) {
@@ -120,12 +129,14 @@ function normalizeModelConfig(raw = {}) {
   }
   const defaultTurnTimeoutSeconds = parseNonNegativeSeconds(raw.defaultTurnTimeoutSeconds, 0);
   const defaultBackend = parseDefaultBackend(raw.defaultBackend);
+  const allowBackendFallback = parseOptionalBoolean(raw.allowBackendFallback);
   return {
     enabledModels,
     defaultModel,
     allowAllModels,
     defaultTurnTimeoutSeconds,
     ...(defaultBackend ? { defaultBackend } : {}),
+    ...(allowBackendFallback !== undefined ? { allowBackendFallback } : {}),
     ...(raw.updatedAt ? { updatedAt: raw.updatedAt } : {}),
   };
 }
@@ -162,6 +173,7 @@ export class SubagentManager {
     backends = {},
     worktrees,
     defaultBackend = process.env.DSH_BACKEND || 'auto',
+    allowBackendFallback = parseOptionalBoolean(process.env.DSH_ALLOW_FALLBACK),
     modelConfig,
     now = () => Date.now(),
   } = {}) {
@@ -169,6 +181,8 @@ export class SubagentManager {
     this.backends = backends;
     this.worktrees = worktrees;
     this.defaultBackend = defaultBackend;
+    this.allowBackendFallback = allowBackendFallback;
+    this._monitorUrl = null;
     this._initialModelConfig = modelConfig ? normalizeModelConfig(modelConfig) : null;
     this._config = null;
     this.now = now;
@@ -253,6 +267,38 @@ export class SubagentManager {
     return this._config?.defaultBackend || this.defaultBackend || 'auto';
   }
 
+  _getEffectiveAllowBackendFallback() {
+    if (this._config?.allowBackendFallback !== undefined) {
+      return Boolean(this._config.allowBackendFallback);
+    }
+    if (this.allowBackendFallback !== undefined) {
+      return Boolean(this.allowBackendFallback);
+    }
+    return true;
+  }
+
+  setMonitorUrl(url) {
+    this._monitorUrl = url || null;
+  }
+
+  getMonitorUrl() {
+    return this._monitorUrl || null;
+  }
+
+  subscribe(listener) {
+    const onCreated = (payload) => listener({ kind: 'agent:created', ...payload });
+    const onEvent = (payload) => listener({ kind: 'agent:event', ...payload });
+    const onDone = (payload) => listener({ kind: 'agent:done', ...payload });
+    this._events.on('agent:created', onCreated);
+    this._events.on('agent:event', onEvent);
+    this._events.on('agent:done', onDone);
+    return () => {
+      this._events.off('agent:created', onCreated);
+      this._events.off('agent:event', onEvent);
+      this._events.off('agent:done', onDone);
+    };
+  }
+
   async getModelConfig() {
     await this.init();
     return {
@@ -261,20 +307,23 @@ export class SubagentManager {
       allowAllModels: Boolean(this._config.allowAllModels),
       defaultTurnTimeoutSeconds: this._config.defaultTurnTimeoutSeconds ?? 0,
       defaultBackend: this._getEffectiveDefaultBackend(),
+      allowBackendFallback: this._getEffectiveAllowBackendFallback(),
       ...(this._config.updatedAt ? { updatedAt: this._config.updatedAt } : {}),
     };
   }
 
-  async setModelConfig({ enabledModels, defaultModel, allowAllModels, defaultTurnTimeoutSeconds, defaultBackend, reset } = {}) {
+  async setModelConfig({ enabledModels, defaultModel, allowAllModels, defaultTurnTimeoutSeconds, defaultBackend, allowBackendFallback, reset } = {}) {
     await this.init();
     if (reset) {
       const nextBackend = defaultBackend !== undefined ? defaultBackend : this._config.defaultBackend;
+      const nextFallback = allowBackendFallback !== undefined ? allowBackendFallback : this._config.allowBackendFallback;
       this._config = normalizeModelConfig({
         enabledModels: [...DEFAULT_ENABLED_MODELS],
         defaultModel: DEFAULT_MODEL,
         allowAllModels: false,
         defaultTurnTimeoutSeconds: 0,
         ...(nextBackend ? { defaultBackend: nextBackend } : {}),
+        ...(nextFallback !== undefined ? { allowBackendFallback: nextFallback } : {}),
         updatedAt: this.now(),
       });
     } else {
@@ -286,6 +335,7 @@ export class SubagentManager {
           ? defaultTurnTimeoutSeconds
           : (this._config.defaultTurnTimeoutSeconds ?? 0),
         defaultBackend: defaultBackend !== undefined ? defaultBackend : this._config.defaultBackend,
+        allowBackendFallback: allowBackendFallback !== undefined ? allowBackendFallback : this._config.allowBackendFallback,
         updatedAt: this.now(),
       };
       this._config = normalizeModelConfig(next);
@@ -358,20 +408,24 @@ export class SubagentManager {
 
   async status() {
     await this.init();
-    const [web, headless, zcode] = await Promise.all([
+    const [web, headless, zcode, mcode] = await Promise.all([
       this.backends.web ? this.backends.web.available() : Promise.resolve({ ok: false, reason: 'not configured' }),
       this.backends.headless ? this.backends.headless.available() : Promise.resolve({ ok: false, reason: 'not configured' }),
       this.backends.zcode ? this.backends.zcode.available() : Promise.resolve({ ok: false, reason: 'not configured' }),
+      this.backends.mcode ? this.backends.mcode.available() : Promise.resolve({ ok: false, reason: 'not configured' }),
     ]);
     const all = [...this._agents.values()].filter((a) => !a.archived);
     const activeAgents = all.filter((a) => a.state === 'running').length;
     return {
+      mcode,
+      zcode,
       web,
       headless,
-      zcode,
       activeAgents,
       totalAgents: all.length,
       defaultBackend: this._getEffectiveDefaultBackend(),
+      allowBackendFallback: this._getEffectiveAllowBackendFallback(),
+      ...(this._monitorUrl ? { monitorUrl: this._monitorUrl } : {}),
     };
   }
 
@@ -391,13 +445,19 @@ export class SubagentManager {
       if (!this.backends.zcode) throw new Error('ZCode backend is not configured');
       resolvedBackend = 'zcode';
       rawModels = await this.backends.zcode.listModels();
+    } else if (backend === 'mcode') {
+      if (!this.backends.mcode) throw new Error('MCode backend is not configured');
+      resolvedBackend = 'mcode';
+      rawModels = await this.backends.mcode.listModels();
     } else {
       const effective = this._getEffectiveDefaultBackend();
-      const order = effective === 'zcode'
-        ? ['zcode', 'web', 'headless']
-        : effective === 'headless'
-          ? ['headless', 'web', 'zcode']
-          : ['web', 'headless', 'zcode'];
+      const order = effective === 'mcode'
+        ? ['mcode', 'zcode', 'web', 'headless']
+        : effective === 'zcode'
+          ? ['zcode', 'mcode', 'web', 'headless']
+          : effective === 'headless'
+            ? ['headless', 'web', 'mcode', 'zcode']
+            : ['web', 'headless', 'mcode', 'zcode'];
       for (const kind of order) {
         const client = this.backends[kind];
         if (!client) continue;
@@ -506,13 +566,22 @@ export class SubagentManager {
         if (!av.ok) throw new Error(av.reason || 'zcode backend is unavailable');
         return { client: zc, kind: 'zcode', notice: null };
       }
+      if (mode === 'mcode') {
+        const mc = this.backends.mcode;
+        if (!mc) throw new Error('MCode backend is not configured');
+        const av = await mc.available();
+        if (!av.ok) throw new Error(av.reason || 'mcode backend is unavailable');
+        return { client: mc, kind: 'mcode', notice: null };
+      }
     }
 
-    const order = mode === 'zcode'
-      ? ['zcode', 'web', 'headless']
-      : mode === 'headless'
-        ? ['headless', 'web', 'zcode']
-        : ['web', 'headless', 'zcode'];
+    const order = mode === 'mcode'
+      ? ['mcode', 'zcode', 'web', 'headless']
+      : mode === 'zcode'
+        ? ['zcode', 'mcode', 'web', 'headless']
+        : mode === 'headless'
+          ? ['headless', 'web', 'mcode', 'zcode']
+          : ['web', 'headless', 'mcode', 'zcode'];
     const primaryKind = order[0];
     let primaryAv = null;
 
@@ -587,7 +656,8 @@ export class SubagentManager {
     }
 
     const requestedBackend = backend !== undefined ? backend : this._getEffectiveDefaultBackend();
-    const allowFallback = backend === undefined || backend === 'auto';
+    const allowFallback = backend === 'auto'
+      || (backend === undefined && this._getEffectiveAllowBackendFallback());
     const { client, kind, notice } = await this._selectBackend(requestedBackend, { allowFallback });
     const warnings = [];
     if (notice) warnings.push(notice);
@@ -772,6 +842,7 @@ export class SubagentManager {
       ...(effAgentPreset ? { agentPreset: effAgentPreset } : {}),
       sessionId: sessionRes.sessionId,
       webUrl: sessionRes.webUrl || null,
+      resumeCommand: sessionRes.resumeCommand || null,
       cwd: effCwd,
       baseCwd: cwd || process.cwd(),
       ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
@@ -793,6 +864,7 @@ export class SubagentManager {
 
     this._agents.set(agentId, rec);
     await this._saveAgent(rec);
+    this._events.emit('agent:created', { agentId: rec.agentId, agent: this._summarizeAgent(rec) });
 
     this._startTurn(rec, client, firstPrompt, prompt, this._resolveTurnTimeoutMs(turnTimeoutSeconds));
 
@@ -810,6 +882,8 @@ export class SubagentManager {
       ...(effAgentPreset ? { agentPreset: effAgentPreset } : {}),
       state: rec.state,
       ...(rec.webUrl ? { webUrl: rec.webUrl } : {}),
+      ...(rec.resumeCommand ? { resumeCommand: rec.resumeCommand } : {}),
+      ...(this._monitorUrl ? { monitorUrl: this._monitorUrl } : {}),
       ...(worktreeInfo ? { worktree: worktreeInfo } : {}),
       ...(rec.model ? { model: rec.model } : {}),
       ...(warnings.length ? { warnings } : {}),
@@ -880,15 +954,17 @@ export class SubagentManager {
       if (ev.type === 'text' && ev.delta) {
         rec.lastText = (rec.lastText ? rec.lastText : '') + ev.delta;
       } else if (ev.type === 'tool_call') {
-        const existing = ev.id ? rec.toolCalls.find((t) => t.id === ev.id) : null;
+        const callId = ev.id || ev.callId;
+        const existing = callId ? rec.toolCalls.find((t) => t.id === callId) : null;
         if (existing) {
           existing.status = ev.status;
+          if (ev.name && (!existing.name || existing.name === 'tool')) existing.name = ev.name;
           if (ev.output !== undefined) existing.output = ev.output;
         } else {
           rec.toolCalls.push({
-            id: ev.id || `tc-${rec.toolCalls.length + 1}`,
+            id: callId || `tc-${rec.toolCalls.length + 1}`,
             name: ev.name,
-            input: ev.input,
+            input: ev.input !== undefined ? ev.input : ev.args,
             status: ev.status || 'started',
             ...(ev.output !== undefined ? { output: ev.output } : {}),
           });
@@ -1227,7 +1303,7 @@ export class SubagentManager {
 
     if (rec.state === 'running') {
       if (interrupt) {
-        if (rec.backend === 'headless' || rec.backend === 'zcode') {
+        if (rec.backend === 'headless' || rec.backend === 'zcode' || rec.backend === 'mcode') {
           // Abort current turn and start a new tracked turn
           const flag = this._activeTurns.get(rec.agentId);
           if (flag) {
@@ -1271,6 +1347,8 @@ export class SubagentManager {
       ...(rec.agentPreset ? { agentPreset: rec.agentPreset } : {}),
       state: rec.state,
       ...(rec.webUrl ? { webUrl: rec.webUrl } : {}),
+      ...(rec.resumeCommand ? { resumeCommand: rec.resumeCommand } : {}),
+      ...(this._monitorUrl ? { monitorUrl: this._monitorUrl } : {}),
       ...(rec.worktree ? { worktree: rec.worktree } : {}),
       ...(rec.model ? { model: rec.model } : {}),
       finalText: rec.lastText,
@@ -1279,6 +1357,58 @@ export class SubagentManager {
       turnCount: rec.turns.length,
       ...(rec.pendingInteractions?.length ? { pendingInteractions: rec.pendingInteractions } : {}),
       ...(rec.error ? { error: rec.error } : {}),
+    };
+  }
+
+  async getMonitorSnapshot({ includeArchived = false } = {}) {
+    await this.init();
+    const nowTs = this.now();
+    const list = [...this._agents.values()]
+      .filter((a) => includeArchived || !a.archived)
+      .sort((a, b) => {
+        const aRun = a.state === 'running' ? 1 : 0;
+        const bRun = b.state === 'running' ? 1 : 0;
+        if (aRun !== bRun) return bRun - aRun;
+        return (b.updatedAt || 0) - (a.updatedAt || 0);
+      });
+
+    const agents = list.map((rec) => {
+      const activeTool = [...rec.toolCalls].reverse().find((t) => t.status === 'started') || null;
+      const lastText = rec.lastText || '';
+      const liveText = lastText.length > 4000 ? lastText.slice(-4000) : lastText;
+      return {
+        agentId: rec.agentId,
+        name: rec.name,
+        type: rec.type,
+        backend: rec.backend,
+        state: rec.state,
+        cwd: rec.cwd,
+        sessionId: rec.sessionId,
+        ...(rec.model ? { model: rec.model } : {}),
+        ...(rec.webUrl ? { webUrl: rec.webUrl } : {}),
+        ...(rec.resumeCommand ? { resumeCommand: rec.resumeCommand } : {}),
+        createdAt: rec.createdAt,
+        updatedAt: rec.updatedAt,
+        elapsedMs: Math.max(0, nowTs - (rec.createdAt || nowTs)),
+        turnCount: rec.turns.length,
+        toolCallCount: rec.toolCalls.length,
+        ...(activeTool ? { activeTool } : {}),
+        toolCalls: rec.toolCalls.slice(-20),
+        liveText,
+        recentEvents: rec.events.slice(-25),
+        ...(rec.usage ? { usage: rec.usage } : {}),
+        ...(rec.error ? { error: rec.error } : {}),
+      };
+    });
+
+    return {
+      defaultBackend: this._getEffectiveDefaultBackend(),
+      allowBackendFallback: this._getEffectiveAllowBackendFallback(),
+      ...(this._monitorUrl ? { monitorUrl: this._monitorUrl } : {}),
+      activeAgents: agents.filter((a) => a.state === 'running').length,
+      totalAgents: agents.length,
+      updatedAt: nowTs,
+      agents,
     };
   }
 
@@ -1347,10 +1477,25 @@ export class SubagentManager {
         if (snap.satisfied) finish(false);
       };
 
+      const lastTextNotifyAt = new Map();
       const onEv = ({ agentId, event }) => {
         if (!unique.includes(agentId)) return;
-        if (event.type === 'tool_call' && event.status === 'started') {
-          onProgress?.({ progress: doneCount, total: unique.length, message: `${agentId}: tool ${event.name}` });
+        const rec = this._agents.get(agentId);
+        const label = rec?.name || agentId;
+        if (event.type === 'tool_call') {
+          if (event.status === 'started') {
+            onProgress?.({ progress: doneCount, total: unique.length, message: `${label}: running tool ${event.name}` });
+          } else if (event.status === 'done' || event.status === 'error') {
+            onProgress?.({ progress: doneCount, total: unique.length, message: `${label}: tool ${event.name} ${event.status}` });
+          }
+        } else if (event.type === 'text' && event.delta) {
+          const nowTs = this.now();
+          const prevTs = lastTextNotifyAt.get(agentId) || 0;
+          if (nowTs - prevTs >= 1500) {
+            lastTextNotifyAt.set(agentId, nowTs);
+            const snippet = (rec?.lastText || event.delta).replace(/\s+/g, ' ').trim().slice(-120);
+            onProgress?.({ progress: doneCount, total: unique.length, message: `${label}: ${snippet}` });
+          }
         }
       };
 

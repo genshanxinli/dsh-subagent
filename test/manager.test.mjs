@@ -829,3 +829,58 @@ test('defaultBackend config persists in config.json and falls back to backup bac
   // Explicit backend='zcode' still fails fast without fallback
   await assert.rejects(() => mgr3.invoke({ prompt: 'strict zcode', backend: 'zcode' }), /zcode unavailable/);
 });
+
+test('mcode backend: defaultBackend=mcode, strict allowBackendFallback=false, subscribe, and getMonitorSnapshot', async () => {
+  const mcHome = path.join(tmp, 'mcode-backend-cfg');
+  const mcodeOk = makeMockBackend('mcode', { ok: true, delayMs: 15 });
+  const zcodeOk = makeMockBackend('zcode', { ok: true, delayMs: 10 });
+  const webOk = makeMockBackend('web', { ok: true, delayMs: 10 });
+
+  const mgr = new SubagentManager({
+    home: mcHome,
+    defaultBackend: 'mcode',
+    allowBackendFallback: false,
+    backends: { mcode: mcodeOk, zcode: zcodeOk, web: webOk },
+  });
+  mgr.setMonitorUrl('http://127.0.0.1:43210');
+
+  const st = await mgr.status();
+  assert.equal(st.defaultBackend, 'mcode');
+  assert.equal(st.allowBackendFallback, false);
+  assert.equal(st.mcode.ok, true);
+  assert.equal(st.monitorUrl, 'http://127.0.0.1:43210');
+
+  const seen = [];
+  const unsub = mgr.subscribe((ev) => seen.push(ev.kind));
+  const res = await mgr.invoke({ prompt: 'hello from mcode', mode: 'sync' });
+  unsub();
+
+  assert.equal(res.backend, 'mcode');
+  assert.equal(res.state, 'done');
+  assert.equal(res.monitorUrl, 'http://127.0.0.1:43210');
+  assert.ok(seen.includes('agent:created'));
+  assert.ok(seen.includes('agent:done'));
+
+  const snap = await mgr.getMonitorSnapshot();
+  assert.equal(snap.defaultBackend, 'mcode');
+  assert.equal(snap.allowBackendFallback, false);
+  assert.equal(snap.monitorUrl, 'http://127.0.0.1:43210');
+  assert.equal(snap.agents.length, 1);
+  assert.equal(snap.agents[0].backend, 'mcode');
+
+  // Persist allowBackendFallback=false and verify strict failure when mcode is unavailable
+  await mgr.setModelConfig({ defaultBackend: 'mcode', allowBackendFallback: false });
+  const mcodeDown = makeMockBackend('mcode', { ok: false, reason: 'mcode cli missing' });
+  const mgrStrict = new SubagentManager({
+    home: mcHome,
+    defaultBackend: 'auto',
+    backends: { mcode: mcodeDown, zcode: zcodeOk, web: webOk },
+  });
+  await assert.rejects(() => mgrStrict.invoke({ prompt: 'must not fallback' }), /mcode/);
+
+  // Flip allowBackendFallback=true -> implicit invoke falls back to zcode
+  await mgrStrict.setModelConfig({ allowBackendFallback: true });
+  const fb = await mgrStrict.invoke({ prompt: 'can fallback now', mode: 'sync' });
+  assert.equal(fb.backend, 'zcode');
+  assert.ok(fb.warnings.some((w) => w.includes('Fell back to zcode')));
+});
