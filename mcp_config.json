@@ -6,13 +6,15 @@
         "${PLUGIN_ROOT}/src/mcp-server.mjs"
       ],
       "env": {
-        "DSH_BACKEND": "zcode"
+        "DSH_BACKEND": "mcode",
+        "DSH_ALLOW_FALLBACK": "0"
       },
       "tools": {
         "dsh_status": { "eager": true },
         "dsh_connect": { "eager": true },
         "list_models": { "eager": true },
         "configure_models": { "eager": true },
+        "monitor_subagents": { "eager": true },
         "define_type": { "eager": true },
         "list_types": { "eager": true },
         "invoke": { "eager": true },

@@ -338,3 +338,33 @@ const html = `<!doctype html>
 await fs.writeFile(outFile, html, 'utf8');
 const stat = await fs.stat(outFile);
 process.stdout.write(`Built ${outFile} (${stat.size} bytes)\n`);
+
+const monitorEntry = path.join(root, 'ui', 'src', 'monitor-app.js');
+const monitorOutFile = path.join(root, 'ui', 'monitor-app.html');
+const monitorBundled = await esbuild.build({
+  entryPoints: [monitorEntry],
+  bundle: true,
+  format: 'iife',
+  platform: 'browser',
+  target: ['es2022'],
+  minify: true,
+  write: false,
+});
+const monitorJs = monitorBundled.outputFiles[0].text.replaceAll('</script>', '<\\/script>');
+const monitorHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>DSH Subagent 实时进度监控</title>
+<style>${css}</style>
+</head>
+<body>
+<div id="app"></div>
+<script>${monitorJs}</script>
+</body>
+</html>
+`;
+await fs.writeFile(monitorOutFile, monitorHtml, 'utf8');
+const monitorStat = await fs.stat(monitorOutFile);
+process.stdout.write(`Built ${monitorOutFile} (${monitorStat.size} bytes)\n`);

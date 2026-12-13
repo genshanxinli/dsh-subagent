@@ -5,7 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createMcpServer, MODELS_APP_URI, MCP_APP_MIME, TOOLS } from '../src/mcp-server.mjs';
+import { createMcpServer, MODELS_APP_URI, MONITOR_APP_URI, MCP_APP_MIME, TOOLS } from '../src/mcp-server.mjs';
 import { SubagentManager } from '../src/subagent-manager.mjs';
 
 const SERVER_PATH = fileURLToPath(new URL('../src/mcp-server.mjs', import.meta.url));
@@ -46,8 +46,8 @@ test('createMcpServer handles initialize, tools/list, tools/call, and progress n
     assert.deepEqual(init.result.capabilities.resources, {});
 
     const list = await srv.handleMessage({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-    assert.equal(list.result.tools.length, 15);
-    assert.equal(TOOLS.length, 15);
+    assert.equal(list.result.tools.length, 17);
+    assert.equal(TOOLS.length, 17);
     assert.ok(list.result.tools.some((t) => t.name === 'respond_interaction'));
     const cfgTool = list.result.tools.find((t) => t.name === 'configure_models');
     assert.equal(cfgTool._meta.ui.resourceUri, MODELS_APP_URI);
@@ -56,7 +56,7 @@ test('createMcpServer handles initialize, tools/list, tools/call, and progress n
     assert.deepEqual(appSaveTool._meta.ui.visibility, ['app']);
 
     const resList = await srv.handleMessage({ jsonrpc: '2.0', id: 21, method: 'resources/list' });
-    assert.equal(resList.result.resources.length, 1);
+    assert.equal(resList.result.resources.length, 2);
     assert.equal(resList.result.resources[0].uri, MODELS_APP_URI);
     assert.equal(resList.result.resources[0].mimeType, MCP_APP_MIME);
 
@@ -185,13 +185,32 @@ test('agentPreset is exposed on define_type, invoke, and batch_invoke schemas', 
   assert.ok(byName.get('batch_invoke').inputSchema.properties.tasks.items.properties.agentPreset);
 });
 
-test('zcode backend is exposed across MCP backend enums', () => {
+test('zcode and mcode backends and monitor_subagents are exposed across MCP schemas', async () => {
   const byName = new Map(TOOLS.map((t) => [t.name, t]));
-  assert.ok(byName.get('list_models').inputSchema.properties.backend.enum.includes('zcode'));
-  assert.ok(byName.get('configure_models').inputSchema.properties.backend.enum.includes('zcode'));
-  assert.ok(byName.get('app_save_model_config').inputSchema.properties.backend.enum.includes('zcode'));
-  assert.ok(byName.get('invoke').inputSchema.properties.backend.enum.includes('zcode'));
-  assert.ok(byName.get('batch_invoke').inputSchema.properties.tasks.items.properties.backend.enum.includes('zcode'));
-  assert.deepEqual(byName.get('configure_models').inputSchema.properties.defaultBackend.enum, ['auto', 'web', 'headless', 'zcode']);
-  assert.deepEqual(byName.get('app_save_model_config').inputSchema.properties.defaultBackend.enum, ['auto', 'web', 'headless', 'zcode']);
+  for (const backendName of ['zcode', 'mcode']) {
+    assert.ok(byName.get('list_models').inputSchema.properties.backend.enum.includes(backendName));
+    assert.ok(byName.get('configure_models').inputSchema.properties.backend.enum.includes(backendName));
+    assert.ok(byName.get('app_save_model_config').inputSchema.properties.backend.enum.includes(backendName));
+    assert.ok(byName.get('invoke').inputSchema.properties.backend.enum.includes(backendName));
+    assert.ok(byName.get('batch_invoke').inputSchema.properties.tasks.items.properties.backend.enum.includes(backendName));
+  }
+  assert.deepEqual(byName.get('configure_models').inputSchema.properties.defaultBackend.enum, ['auto', 'mcode', 'zcode', 'web', 'headless']);
+  assert.deepEqual(byName.get('app_save_model_config').inputSchema.properties.defaultBackend.enum, ['auto', 'mcode', 'zcode', 'web', 'headless']);
+  assert.ok(byName.get('configure_models').inputSchema.properties.allowBackendFallback);
+  assert.equal(byName.get('monitor_subagents')._meta.ui.resourceUri, MONITOR_APP_URI);
+
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), 'mcp-mon-'));
+  try {
+    const srv = createMcpServer({ manager: makeStubManager(tmp) });
+    const resList = await srv.handleMessage({ jsonrpc: '2.0', id: 10, method: 'resources/list' });
+    assert.ok(resList.result.resources.some((r) => r.uri === MONITOR_APP_URI));
+    const monRead = await srv.handleMessage({ jsonrpc: '2.0', id: 11, method: 'resources/read', params: { uri: MONITOR_APP_URI } });
+    assert.equal(monRead.result.contents[0].mimeType, MCP_APP_MIME);
+    assert.match(monRead.result.contents[0].text, /DSH Subagent/);
+    const monCall = await srv.handleMessage({ jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'monitor_subagents', arguments: {} } });
+    assert.equal(monCall.result.isError, undefined);
+    assert.ok(Array.isArray(monCall.result.structuredContent.agents));
+  } finally {
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
 });

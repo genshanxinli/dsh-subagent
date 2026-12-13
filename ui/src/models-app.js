@@ -108,28 +108,37 @@ function render() {
   const webOk = payload.status?.web?.ok;
   const headlessOk = payload.status?.headless?.ok;
   const zcodeOk = payload.status?.zcode?.ok;
+  const mcodeOk = payload.status?.mcode?.ok;
   const zcodeVer = payload.status?.zcode?.version ? ` v${payload.status.zcode.version}` : '';
-  const backendBadge = payload.backend === 'zcode'
-    ? `<span class="badge ok">ZCode 已连接${esc(zcodeVer)}</span>`
-    : payload.backend === 'web'
-      ? `<span class="badge ok">dsh web 已连接</span>`
-      : payload.status?.defaultBackend === 'zcode' && zcodeOk
-        ? `<span class="badge ok">ZCode 已连接${esc(zcodeVer)}</span>`
-        : headlessOk
-          ? `<span class="badge warn">${webOk === false && payload.status?.web?.reachable ? 'dsh web 未认证 · 当前使用 headless' : '当前使用 headless'}</span>`
-          : `<span class="badge err">后端不可用</span>`;
+  const mcodeVer = payload.status?.mcode?.version ? ` v${payload.status.mcode.version}` : '';
+  const backendBadge = payload.backend === 'mcode'
+    ? `<span class="badge ok">MCode 已连接${esc(mcodeVer)}</span>`
+    : payload.backend === 'zcode'
+      ? `<span class="badge ok">ZCode 已连接${esc(zcodeVer)}</span>`
+      : payload.backend === 'web'
+        ? `<span class="badge ok">dsh web 已连接</span>`
+        : payload.status?.defaultBackend === 'mcode' && mcodeOk
+          ? `<span class="badge ok">MCode 已连接${esc(mcodeVer)}</span>`
+          : payload.status?.defaultBackend === 'zcode' && zcodeOk
+            ? `<span class="badge ok">ZCode 已连接${esc(zcodeVer)}</span>`
+            : headlessOk
+              ? `<span class="badge warn">${webOk === false && payload.status?.web?.reachable ? 'dsh web 未认证 · 当前使用 headless' : '当前使用 headless'}</span>`
+              : `<span class="badge err">后端不可用</span>`;
 
   const enabledCount = allowAll ? allModels.length : enabledSet.size;
   const turnTimeoutSec = cfg.defaultTurnTimeoutSeconds ?? 0;
   const timeoutLabel = turnTimeoutSec > 0 ? `${turnTimeoutSec} 秒` : '不限时';
   const defaultBackend = cfg.defaultBackend || payload.status?.defaultBackend || 'auto';
+  const allowFallback = cfg.allowBackendFallback !== undefined ? Boolean(cfg.allowBackendFallback) : true;
   const backendLabels = {
+    mcode: 'MCode',
     zcode: 'ZCode',
-    auto: '自动 (Web → Headless → ZCode)',
+    auto: '自动 (Web → Headless → MCode → ZCode)',
     web: 'DSH Web',
     headless: 'DSH Headless',
   };
   const backendLabel = backendLabels[defaultBackend] || defaultBackend;
+  const mcodeTag = mcodeOk ? '在线' : '不可用';
   const zcodeTag = zcodeOk ? '在线' : '不可用';
   const webTag = webOk ? '已连接' : (payload.status?.web?.reachable ? '未认证' : '未启动');
   const hlTag = headlessOk ? '可用' : '不可用';
@@ -240,13 +249,18 @@ function render() {
         <div class="timeout-info">
           <strong>默认后端：</strong>
           <span>${esc(backendLabel)}</span>
-          <span class="muted">（优先走默认后端，不可用时自动切备用）</span>
+          <span class="muted">（${allowFallback ? '不可用时自动切备用' : '严格模式：不可用直接报错，不静默回退'}）</span>
         </div>
         <div class="timeout-controls">
+          <button type="button" class="btn btn-xs ${defaultBackend === 'mcode' ? 'btn-active' : 'btn-ghost'}" data-action="set-backend" data-backend="mcode" ${state.saving ? 'disabled' : ''}>MCode (${esc(mcodeTag)})</button>
           <button type="button" class="btn btn-xs ${defaultBackend === 'zcode' ? 'btn-active' : 'btn-ghost'}" data-action="set-backend" data-backend="zcode" ${state.saving ? 'disabled' : ''}>ZCode (${esc(zcodeTag)})</button>
           <button type="button" class="btn btn-xs ${defaultBackend === 'auto' ? 'btn-active' : 'btn-ghost'}" data-action="set-backend" data-backend="auto" ${state.saving ? 'disabled' : ''}>自动 (auto)</button>
           <button type="button" class="btn btn-xs ${defaultBackend === 'web' ? 'btn-active' : 'btn-ghost'}" data-action="set-backend" data-backend="web" ${state.saving ? 'disabled' : ''}>DSH Web (${esc(webTag)})</button>
           <button type="button" class="btn btn-xs ${defaultBackend === 'headless' ? 'btn-active' : 'btn-ghost'}" data-action="set-backend" data-backend="headless" ${state.saving ? 'disabled' : ''}>DSH Headless (${esc(hlTag)})</button>
+          <label class="toggle-wrap" title="关闭后仅使用默认后端，失败直接报错（推荐测试期关闭）">
+            <input id="allowFallbackToggle" type="checkbox" ${allowFallback ? 'checked' : ''} ${state.saving ? 'disabled' : ''} />
+            <span>允许自动回退</span>
+          </label>
         </div>
       </section>
 
@@ -344,6 +358,21 @@ rootEl?.addEventListener('change', async (ev) => {
         allowAllModels: target.checked,
       },
       target.checked ? '已开启“允许全部模型”' : '已切换为白名单模式',
+    );
+    return;
+  }
+
+  if (target.id === 'allowFallbackToggle') {
+    await saveConfig(
+      {
+        enabledModels: cfg.enabledModels,
+        defaultModel: cfg.defaultModel,
+        allowAllModels: cfg.allowAllModels,
+        defaultTurnTimeoutSeconds: cfg.defaultTurnTimeoutSeconds ?? 0,
+        defaultBackend: cfg.defaultBackend,
+        allowBackendFallback: target.checked,
+      },
+      target.checked ? '已开启默认后端不可用时自动回退' : '已开启严格模式：默认后端不可用直接报错，不静默回退',
     );
     return;
   }

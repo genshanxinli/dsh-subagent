@@ -7,17 +7,20 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import DshWebClient from './dsh-web-client.mjs';
 import DshHeadlessClient from './dsh-headless-client.mjs';
 import ZcodeAppServerClient from './zcode-client.mjs';
+import McodeAcpClient from './mcode-client.mjs';
+import LiveMonitorServer from './live-monitor-server.mjs';
 import { WorktreeManager } from './worktree-manager.mjs';
 import { SubagentManager } from './subagent-manager.mjs';
 
 const PLUGIN_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 export const MODELS_APP_URI = 'ui://dsh-subagent/models.html';
+export const MONITOR_APP_URI = 'ui://dsh-subagent/monitor.html';
 export const MCP_APP_MIME = 'text/html;profile=mcp-app';
 
 export const TOOLS = [
   {
     name: 'dsh_status',
-    description: 'Check availability and auth status of dsh web, dsh headless, and zcode backends, plus active subagent count.',
+    description: 'Check availability and auth status of mcode, zcode, dsh web, and dsh headless backends, active subagent count, and live monitorUrl.',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
   },
   {
@@ -37,11 +40,11 @@ export const TOOLS = [
   },
   {
     name: 'list_models',
-    description: 'List available providers, models, and reasoningEfforts from dsh web, headless, or zcode (filtered to enabled allowlist by default; pass includeDisabled:true for full catalog).',
+    description: 'List available providers, models, and reasoningEfforts from mcode, zcode, dsh web, or headless (filtered to enabled allowlist by default; pass includeDisabled:true for full catalog).',
     inputSchema: {
       type: 'object',
       properties: {
-        backend: { type: 'string', enum: ['web', 'headless', 'zcode'], description: 'Optional backend override' },
+        backend: { type: 'string', enum: ['mcode', 'zcode', 'web', 'headless'], description: 'Optional backend override' },
         includeDisabled: { type: 'boolean', description: 'Include models currently disabled by plugin config (default false)' },
       },
       additionalProperties: false,
@@ -49,7 +52,7 @@ export const TOOLS = [
   },
   {
     name: 'configure_models',
-    description: 'Open the interactive DSH Models configuration UI (checklist of enabled models and default model), or update enabledModels / defaultModel / allowAllModels / reset directly.',
+    description: 'Open the interactive DSH Models configuration UI (checklist of enabled models, default backend, fallback toggle, and default model), or update settings directly.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -59,11 +62,12 @@ export const TOOLS = [
           description: 'Model keys in "provider/model" form to enable',
         },
         defaultModel: { type: 'string', description: 'Default model key in "provider/model" form' },
-        allowAllModels: { type: 'boolean', description: 'If true, allow all dsh models instead of only enabledModels' },
+        allowAllModels: { type: 'boolean', description: 'If true, allow all models instead of only enabledModels' },
         defaultTurnTimeoutSeconds: { type: 'number', description: 'Default per-turn execution timeout in seconds (0 = unlimited, default 0)' },
-        defaultBackend: { type: 'string', enum: ['auto', 'web', 'headless', 'zcode'], description: 'Default execution backend (auto, web, headless, zcode); falls back to backup backends automatically when unavailable' },
+        defaultBackend: { type: 'string', enum: ['auto', 'mcode', 'zcode', 'web', 'headless'], description: 'Default execution backend (auto, mcode, zcode, web, headless)' },
+        allowBackendFallback: { type: 'boolean', description: 'Whether implicit invokes may fall back to backup backends when defaultBackend is unavailable (false = strict mode)' },
         reset: { type: 'boolean', description: 'Reset to plugin defaults (default opendesign/deepseek-v4.1-flash-eco; opendesign/deepseek-v4.1-flash + opendesign/deepseek-v4.1-flash-eco enabled, turnTimeout 0)' },
-        backend: { type: 'string', enum: ['web', 'headless', 'zcode'], description: 'Optional backend override when loading catalog' },
+        backend: { type: 'string', enum: ['mcode', 'zcode', 'web', 'headless'], description: 'Optional backend override when loading catalog' },
       },
       additionalProperties: false,
     },
@@ -87,9 +91,44 @@ export const TOOLS = [
         defaultModel: { type: 'string' },
         allowAllModels: { type: 'boolean' },
         defaultTurnTimeoutSeconds: { type: 'number' },
-        defaultBackend: { type: 'string', enum: ['auto', 'web', 'headless', 'zcode'] },
+        defaultBackend: { type: 'string', enum: ['auto', 'mcode', 'zcode', 'web', 'headless'] },
+        allowBackendFallback: { type: 'boolean' },
         reset: { type: 'boolean' },
-        backend: { type: 'string', enum: ['web', 'headless', 'zcode'] },
+        backend: { type: 'string', enum: ['mcode', 'zcode', 'web', 'headless'] },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { visibility: ['app'] },
+    },
+  },
+  {
+    name: 'monitor_subagents',
+    description: 'Open the live DSH Subagent progress monitor UI (auto-refreshing streaming output, tool calls, token usage, mcode resume commands, and browser SSE monitorUrl).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeArchived: { type: 'boolean', description: 'Include archived subagents (default false)' },
+      },
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: { resourceUri: MONITOR_APP_URI },
+      'com.google.antigravity/ui': {
+        entrypoints: [
+          { type: 'aux_pane', title: 'DSH Monitor' },
+          { type: 'global', title: 'DSH Monitor' },
+        ],
+      },
+    },
+  },
+  {
+    name: 'app_get_monitor_snapshot',
+    description: 'Fetch latest live monitor snapshot for the MCP App UI.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        includeArchived: { type: 'boolean' },
       },
       additionalProperties: false,
     },
@@ -145,7 +184,7 @@ export const TOOLS = [
         model: { type: 'string' },
         reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'max'], description: "Reasoning effort level (default: 'max'). Strongly recommended: use 'max' for problem-solving and coding (including deepseek-v4.1-flash and deepseek-v4.1-flash-eco); only use 'high', 'medium', or 'low' when strong capability is explicitly not needed." },
         agentPreset: { type: 'string', description: 'dsh agent preset to run the session with (default "worker"; pass "" or "default" to omit)' },
-        backend: { type: 'string', enum: ['auto', 'web', 'headless', 'zcode'], description: 'auto prefers dsh web, falls back to headless/zcode; or explicitly select web, headless, or zcode' },
+        backend: { type: 'string', enum: ['auto', 'mcode', 'zcode', 'web', 'headless'], description: 'Omit to use configured defaultBackend; or explicitly select mcode, zcode, web, headless, or auto' },
         permissionMode: { type: 'string', description: 'Permission preset (default danger-full-access; options: danger-full-access, workspace-write, read-only, auto)' },
         approvalPolicy: { type: 'string', description: 'Approval policy for headless mode (default never)' },
         addDirs: { type: 'array', items: { type: 'string' } },
@@ -183,7 +222,7 @@ export const TOOLS = [
               model: { type: 'string' },
               reasoningEffort: { type: 'string', enum: ['low', 'medium', 'high', 'max'], description: "Reasoning effort level (default: 'max'). Strongly recommended: use 'max' for problem-solving and coding (including deepseek-v4.1-flash and deepseek-v4.1-flash-eco); only use 'high', 'medium', or 'low' when strong capability is explicitly not needed." },
               agentPreset: { type: 'string', description: 'Per-task dsh agent preset (default "worker"; pass "" to omit)' },
-              backend: { type: 'string', enum: ['auto', 'web', 'headless', 'zcode'] },
+              backend: { type: 'string', enum: ['auto', 'mcode', 'zcode', 'web', 'headless'] },
               permissionMode: { type: 'string', description: 'Permission preset (default danger-full-access)' },
               systemPrompt: { type: 'string' },
               turnTimeoutSeconds: { type: 'number', description: 'Max execution time per turn in seconds (0 = unlimited)' },
@@ -333,6 +372,7 @@ export function createDefaultManager({
       web: new DshWebClient({ authFile: path.join(home, 'auth.json') }),
       headless: new DshHeadlessClient({ home }),
       zcode: new ZcodeAppServerClient(),
+      mcode: new McodeAcpClient(),
     },
     worktrees: new WorktreeManager(),
   });
@@ -364,7 +404,8 @@ export function createMcpServer({ manager = createDefaultManager(), notify, excl
           args.defaultModel !== undefined ||
           args.allowAllModels !== undefined ||
           args.defaultTurnTimeoutSeconds !== undefined ||
-          args.defaultBackend !== undefined
+          args.defaultBackend !== undefined ||
+          args.allowBackendFallback !== undefined
         ) {
           await manager.setModelConfig(args);
         }
@@ -390,6 +431,24 @@ export function createMcpServer({ manager = createDefaultManager(), notify, excl
           __mcpResult: true,
           content: [{ type: 'text', text: JSON.stringify({ ok: true, config: payload.config }) }],
           structuredContent: payload,
+        };
+      }
+      case 'monitor_subagents':
+      case 'app_get_monitor_snapshot': {
+        const snap = await manager.getMonitorSnapshot({ includeArchived: Boolean(args.includeArchived) });
+        return {
+          __mcpResult: true,
+          content: [{
+            type: 'text',
+            text: JSON.stringify({
+              ok: true,
+              defaultBackend: snap.defaultBackend,
+              activeAgents: snap.activeAgents,
+              totalAgents: snap.totalAgents,
+              ...(snap.monitorUrl ? { monitorUrl: snap.monitorUrl } : {}),
+            }),
+          }],
+          structuredContent: snap,
         };
       }
       case 'define_type': return manager.defineType(args);
@@ -446,16 +505,25 @@ export function createMcpServer({ manager = createDefaultManager(), notify, excl
                 mimeType: MCP_APP_MIME,
                 _meta: { ui: { prefersBorder: false } },
               },
+              {
+                uri: MONITOR_APP_URI,
+                name: 'DSH Subagent Live Monitor',
+                description: 'Real-time progress, streaming output, and tool timeline monitor for dispatched subagents.',
+                mimeType: MCP_APP_MIME,
+                _meta: { ui: { prefersBorder: false } },
+              },
             ],
           },
         };
       }
       if (method === 'resources/read') {
         const uri = params?.uri;
-        if (uri !== MODELS_APP_URI) {
+        if (uri !== MODELS_APP_URI && uri !== MONITOR_APP_URI) {
           return { jsonrpc: '2.0', id, error: { code: -32002, message: `Resource not found: ${uri}` } };
         }
-        const htmlPath = process.env.DSH_MODELS_APP_HTML || path.join(PLUGIN_ROOT, 'ui', 'models-app.html');
+        const htmlPath = uri === MONITOR_APP_URI
+          ? (process.env.DSH_MONITOR_APP_HTML || path.join(PLUGIN_ROOT, 'ui', 'monitor-app.html'))
+          : (process.env.DSH_MODELS_APP_HTML || path.join(PLUGIN_ROOT, 'ui', 'models-app.html'));
         const html = await fs.readFile(htmlPath, 'utf8');
         return {
           jsonrpc: '2.0',
@@ -463,7 +531,7 @@ export function createMcpServer({ manager = createDefaultManager(), notify, excl
           result: {
             contents: [
               {
-                uri: MODELS_APP_URI,
+                uri,
                 mimeType: MCP_APP_MIME,
                 text: html,
                 _meta: { ui: { prefersBorder: false } },
@@ -524,8 +592,17 @@ function startStdio() {
   };
   const manager = createDefaultManager();
   const server = createMcpServer({ manager, notify });
+  let liveMonitor = null;
+  if (process.env.DSH_DISABLE_LIVE_MONITOR !== '1') {
+    liveMonitor = new LiveMonitorServer({ manager });
+    liveMonitor.start().catch((err) => {
+      process.stderr.write(`[dsh-subagent] live monitor start warning: ${err?.message || err}\n`);
+    });
+  }
   const cleanup = () => {
+    liveMonitor?.close?.().catch(() => {});
     manager.backends?.zcode?.destroy?.().catch(() => {});
+    manager.backends?.mcode?.destroy?.().catch(() => {});
   };
   process.once('SIGINT', cleanup);
   process.once('SIGTERM', cleanup);
@@ -599,6 +676,7 @@ async function runCli(args) {
     process.stdout.write(`${JSON.stringify(printable, null, 2)}\n`);
   } finally {
     await manager.backends?.zcode?.destroy?.().catch(() => {});
+    await manager.backends?.mcode?.destroy?.().catch(() => {});
   }
 }
 

@@ -5,13 +5,13 @@ description: Run DeepSeek Harness (dsh) subagents from Antigravity via the dsh-s
 
 # dsh-subagent runbook
 
-Tools (server `dsh-subagent`): `dsh_status`, `dsh_connect`, `list_models`, `configure_models`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `respond_interaction`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
+Tools (server `dsh-subagent`): `dsh_status`, `dsh_connect`, `list_models`, `configure_models`, `monitor_subagents`, `define_type`, `list_types`, `invoke`, `batch_invoke`, `send_message`, `respond_interaction`, `wait_subagents`, `inspect_subagent`, `manage_subagents`, `worktree`.
 Every `agent` argument accepts an agentId or a unique name.
 
 ## 1. Connect & Default Backend
-1. `dsh_status` → `{web:{ok,url}, headless:{ok,bin,version}, zcode:{ok,cliPath,version}, defaultBackend, activeAgents}`.
-2. **Respect `defaultBackend`**: omit `backend` on `invoke`/`batch_invoke` unless the user explicitly asks to override it. The server uses `defaultBackend` (configured in the **DSH Models** UI / `configure_models {defaultBackend}` or `DSH_BACKEND` env) and automatically falls back to backup backends if unavailable.
-3. `defaultBackend === "zcode"` and `zcode.ok` is true: ready immediately (no extra auth needed; reuses local ZCode Desktop config). Do **not** try `headless` first or prompt for a `dsh web` launch URL.
+1. `dsh_status` → `{mcode:{ok,cliPath,version}, zcode:{ok,cliPath,version}, web:{ok,url}, headless:{ok,bin,version}, defaultBackend, allowBackendFallback, monitorUrl, activeAgents}`.
+2. **Respect `defaultBackend` and `allowBackendFallback`**: omit `backend` on `invoke`/`batch_invoke` unless the user explicitly asks to override it. The server uses `defaultBackend` (configured in the **DSH Models** UI / `configure_models {defaultBackend, allowBackendFallback}` or `DSH_BACKEND`/`DSH_ALLOW_FALLBACK` env). When `allowBackendFallback` is `false`, unavailability or errors on `defaultBackend` fail fast instead of falling back to another backend.
+3. `defaultBackend === "mcode"` and `mcode.ok` is true (or `zcode` with `zcode.ok` true): ready immediately via local ACP / app-server (no extra auth needed). Do **not** try `headless` first or prompt for a `dsh web` launch URL.
 4. `web.ok` true: agents appear live in `dsh web` and results carry a `webUrl`.
 5. Only when `defaultBackend` is `web` (or `auto` intending live Web UI) and `dsh web` is running but unauthenticated: ask the user for the launch URL printed by `dsh web`, then `dsh_connect {launchUrl:"<url>"}`. Never bypass auth or read credential files.
 
@@ -31,7 +31,7 @@ Every `agent` argument accepts an agentId or a unique name.
 - Single: `invoke {prompt, type?, name?, mode?:"async"|"sync", cwd?, isolation?, provider?, model?, reasoningEffort?, backend?, turnTimeoutSeconds?, timeoutSeconds?, addDirs?[]}`. Async returns `{agentId, webUrl, state}`; sync adds `finalText`, `usage`. `turnTimeoutSeconds` defaults to `0` (unlimited per-turn execution, configurable via `configure_models` or `DSH_TURN_TIMEOUT_SECONDS`); `timeoutSeconds` (default `600`) only bounds waiting.
 - Parallel: `batch_invoke {tasks:[{prompt, type?, name?, model?, ...}], mode?, maxParallel?}` → `{agents:[...]}`.
 - Prompts must be self-contained (goal, paths, constraints, output format). Give names for easy reference.
-- Always tell the user the `webUrl`.
+- Always share `monitorUrl` (local real-time SSE dashboard for all backends) and/or `webUrl` (`dsh web`), plus `resumeCommand` (`mcode --session <id>`) when running on `mcode`.
 
 ## 5. Steer, continue, and answer interactive prompts
 - `send_message {agent, message, interrupt?}`:
@@ -46,6 +46,7 @@ Every `agent` argument accepts an agentId or a unique name.
   - If the human already confirmed in `dsh web` UI, calling `inspect_subagent` / `wait_subagents` / `respond_interaction` automatically reconciles state back to `running` or `done`.
 
 ## 6. Wait and observe
+- **Real-time monitor (`monitor_subagents` & `monitorUrl`)**: call `monitor_subagents` (or open **DSH Monitor** in the Antigravity side-pane / sidebar) for a live auto-refreshing panel showing active subagents, streaming output, tool calls, token usage, and cancel/kill/steer controls. Every server also hosts a local SSE dashboard at `monitorUrl` (returned by `dsh_status`, `invoke`, and `monitor_subagents`).
 - **Event-driven background waiter (recommended in Antigravity)**: `node ~/.gemini/config/plugins/dsh-subagent/src/wait-cli.mjs --agent <id|name,...> [--session <id,...>] [--mode all|any]` — run via background `run_command` (`WaitMsBeforeAsync: 500`, `NotificationTimeoutSeconds: 900`) and end your turn. It subscribes to `dsh web`'s `session/wait` long-poll (or `fs.watch` on headless) with 0 polling and exits immediately on completion (including surfacing `pendingInteractions` on `input-required`), triggering Antigravity's reactive wakeup with 0 idle tokens and no 180s MCP timeout.
 - `wait_subagents {agents?, mode?:"any"|"all", timeoutSeconds?=600}` → `{done:[results], pending:[ids], timedOut}`. Event-driven MCP tool, best for short tasks (`timeoutSeconds: 120`–`150` in Antigravity). Never tight-loop it.
 - `inspect_subagent {agent, events?:n, messages?:bool}` for a one-off look (state, last text, `pendingInteractions`, tool calls, tokens, model, `webUrl`). Never loop it.
