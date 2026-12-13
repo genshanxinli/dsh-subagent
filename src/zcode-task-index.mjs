@@ -170,7 +170,7 @@ export class ZcodeTaskIndexSync {
         updatedAt: now,
         mode,
         provider: 'glm',
-        titleOverridden: false,
+        titleOverridden: true,
         status,
         ...(modelStr ? { model: modelStr } : {}),
         ...(reasoningEffort ? { thoughtLevel: reasoningEffort } : {}),
@@ -188,9 +188,9 @@ export class ZcodeTaskIndexSync {
         ) VALUES (
           ?, ?, ?, ?, ?,
           'glm', ?, ?, ?, ?,
-          0, 0, 0, 0, 0,
+          0, 0, 0, 0, 1,
           ?, ?, 'local', ?, ?,
-          ?, ?, 0, 'generated',
+          ?, ?, 0, 'custom',
           ?, ?, 0, ?
         )
         ON CONFLICT(workspace_key, task_id) DO UPDATE SET
@@ -199,9 +199,11 @@ export class ZcodeTaskIndexSync {
           mode = excluded.mode,
           model = COALESCE(excluded.model, tasks.model),
           updated_at = excluded.updated_at,
+          title_overridden = 1,
           meta_json = excluded.meta_json,
           searchable_text = excluded.searchable_text,
           cli_title = excluded.cli_title,
+          cli_title_source = 'custom',
           cli_updated_at = excluded.cli_updated_at
       `);
 
@@ -274,6 +276,7 @@ export class ZcodeTaskIndexSync {
       meta.updatedAt = now;
       meta.mode = existing.mode || 'yolo';
       meta.provider = 'glm';
+      meta.titleOverridden = true;
       meta.status = nextStatus;
       if (nextModel) meta.model = nextModel;
       if (reasoningEffort) meta.thoughtLevel = reasoningEffort;

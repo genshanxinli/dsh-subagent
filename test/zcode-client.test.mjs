@@ -586,9 +586,12 @@ test('tasks-index.sqlite sync: creates, updates status/model/error, matches proj
     assert.equal(row.model, 'custom:opendesign/deepseek-v4.1-flash-eco');
     assert.equal(row.host_id, 'local');
     assert.equal(row.worktree_root, null);
+    assert.equal(row.title_overridden, 1);
+    assert.equal(row.cli_title_source, 'custom');
     const meta1 = JSON.parse(row.meta_json);
     assert.equal(meta1.taskId, s1.sessionId);
     assert.equal(meta1.workspacePath, tmp);
+    assert.equal(meta1.titleOverridden, true);
     assert.equal(meta1.model, 'custom:opendesign/deepseek-v4.1-flash-eco');
 
     // 2. Completed turn updates task_status, cli_last_outcome, and searchable_text
