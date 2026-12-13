@@ -575,9 +575,9 @@ test('tasks-index.sqlite sync: creates, updates status/model/error, matches proj
 
     let row = readRow(s1.sessionId);
     assert.ok(row, 'expected task row to be inserted on createSession');
-    assert.equal(row.workspace_key, defaultWs);
-    assert.equal(row.workspace_path, defaultWs);
-    assert.equal(row.root_path, defaultWs);
+    assert.equal(row.workspace_key, tmp);
+    assert.equal(row.workspace_path, tmp);
+    assert.equal(row.root_path, tmp);
     assert.equal(row.project_id, null);
     assert.equal(row.title, '[fast] greet-user');
     assert.equal(row.task_status, 'running');
@@ -585,9 +585,10 @@ test('tasks-index.sqlite sync: creates, updates status/model/error, matches proj
     assert.equal(row.mode, 'yolo');
     assert.equal(row.model, 'custom:opendesign/deepseek-v4.1-flash-eco');
     assert.equal(row.host_id, 'local');
-    assert.equal(row.worktree_root, tmp);
+    assert.equal(row.worktree_root, null);
     const meta1 = JSON.parse(row.meta_json);
     assert.equal(meta1.taskId, s1.sessionId);
+    assert.equal(meta1.workspacePath, tmp);
     assert.equal(meta1.model, 'custom:opendesign/deepseek-v4.1-flash-eco');
 
     // 2. Completed turn updates task_status, cli_last_outcome, and searchable_text

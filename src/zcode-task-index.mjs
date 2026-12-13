@@ -134,15 +134,14 @@ export class ZcodeTaskIndexSync {
       }
     }
 
-    const fallbackWs = this.defaultWorkspacePath;
-    const isDifferent = Boolean(absCwd && absCwd !== fallbackWs);
+    const effectiveWs = absCwd || this.defaultWorkspacePath;
     return {
-      workspaceKey: fallbackWs,
-      workspacePath: fallbackWs,
-      rootPath: fallbackWs,
+      workspaceKey: effectiveWs,
+      workspacePath: effectiveWs,
+      rootPath: effectiveWs,
       projectId: null,
-      worktreeRoot: isDifferent ? absCwd : null,
-      executionDirectories: isDifferent ? JSON.stringify([absCwd]) : null,
+      worktreeRoot: null,
+      executionDirectories: null,
     };
   }
 
